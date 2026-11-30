@@ -26,13 +26,6 @@ const ANSIBLE_STATUS_MAP = {
   failed: { label: 'Configuration Failed', color: 'text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' },
 };
 
-const PUPPET_STATUS_MAP = {
-  pending: { label: 'Pending Desired State', color: 'text-slate-400', bg: 'bg-slate-800/40', border: 'border-slate-700' },
-  applying: { label: 'Enforcing State (Puppet)', color: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30', pulse: true },
-  applied: { label: 'Desired State Active', color: 'text-mint-400', bg: 'bg-mint-500/10', border: 'border-mint-500/30' },
-  failed: { label: 'Enforcement Failed', color: 'text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' },
-};
-
 const JENKINS_STATUS_MAP = {
   idle: { label: 'Ready to Deploy', color: 'text-slate-400', bg: 'bg-slate-800/40', border: 'border-slate-700' },
   building: { label: 'Building Image', color: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30', pulse: true },
@@ -58,7 +51,7 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
   const [copiedKey, setCopiedKey] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
   const [showConfirmDestroy, setShowConfirmDestroy] = useState(false);
-  const [activeTab, setActiveTab] = useState('ansible'); // 'ansible', 'puppet', 'terraform', 'monitoring'
+  const [activeTab, setActiveTab] = useState('ansible'); // 'ansible', 'terraform', 'monitoring'
   const [monitoringData, setMonitoringData] = useState(null);
   const [monitoringLoading, setMonitoringLoading] = useState(false);
   const logsEndRef = useRef(null);
@@ -115,21 +108,20 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
     if (!isOpen || !infra) return;
     const isBusy =
       ['PENDING', 'INITIALIZING', 'PLANNING', 'PROVISIONING', 'DESTROYING'].includes(infra.status) ||
-      infra.configurationStatus === 'configuring' ||
-      infra.puppetStatus === 'applying';
+      infra.configurationStatus === 'configuring';
 
     if (!isBusy) return;
 
     const interval = setInterval(fetchInfra, 3000);
     return () => clearInterval(interval);
-  }, [isOpen, infra?.status, infra?.configurationStatus, infra?.puppetStatus]);
+  }, [isOpen, infra?.status, infra?.configurationStatus]);
 
   // Scroll logs to bottom when active tab logs update
   useEffect(() => {
     if (logsEndRef.current) {
       logsEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [infra?.logs, infra?.configurationLogs, infra?.puppetLogs, activeTab]);
+  }, [infra?.logs, infra?.configurationLogs, activeTab]);
 
   const copyToClipboard = (text, key) => {
     navigator.clipboard.writeText(text);
@@ -196,52 +188,6 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
     }
   };
 
-  const handleRunPuppet = async () => {
-    if (!infra?._id) return;
-    setActionLoading(true);
-    try {
-      await api.post(`/infrastructure/${infra._id}/puppet/apply`);
-      setActiveTab('puppet');
-      fetchInfra();
-      if (onUpdated) onUpdated();
-    } catch (err) {
-      alert(err.response?.data?.msg || 'Failed to start Puppet desired-state enforcement');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleRetryPuppet = async () => {
-    if (!infra?._id) return;
-    setActionLoading(true);
-    try {
-      await api.post(`/infrastructure/${infra._id}/puppet/retry`);
-      setActiveTab('puppet');
-      fetchInfra();
-      if (onUpdated) onUpdated();
-    } catch (err) {
-      alert(err.response?.data?.msg || 'Failed to retry Puppet enforcement');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleSimulateDrift = async () => {
-    if (!infra?._id) return;
-    if (!window.confirm('Simulate configuration drift on the dedicated host (chmod /etc/stackpilot to 0777 and remove stackpilot.conf) to demonstrate automated Puppet remediation?')) return;
-    setActionLoading(true);
-    try {
-      await api.post(`/infrastructure/${infra._id}/puppet/simulate-drift`);
-      setActiveTab('puppet');
-      fetchInfra();
-      if (onUpdated) onUpdated();
-    } catch (err) {
-      alert(err.response?.data?.msg || 'Failed to simulate drift');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
   const handleTriggerRemoteDeploy = async () => {
     if (!deployment?._id) return;
     setActionLoading(true);
@@ -292,7 +238,6 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
 
   const tfStatusConfig = TERRAFORM_STATUS_MAP[infra?.status] || TERRAFORM_STATUS_MAP.PENDING;
   const ansibleStatusConfig = ANSIBLE_STATUS_MAP[infra?.configurationStatus] || ANSIBLE_STATUS_MAP.pending;
-  const puppetStatusConfig = PUPPET_STATUS_MAP[infra?.puppetStatus || 'pending'] || PUPPET_STATUS_MAP.pending;
   const currentRemoteStatus = currentDep?.remoteDeploymentStatus || 'idle';
   const jenkinsStatusConfig = JENKINS_STATUS_MAP[currentRemoteStatus] || JENKINS_STATUS_MAP.idle;
   const nagiosStatusConfig = NAGIOS_STATUS_MAP[infra?.monitoringStatus || 'pending'] || NAGIOS_STATUS_MAP.pending;
@@ -304,7 +249,6 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
     : 'Waiting for Public IP...';
 
   const displayedLogs =
-    activeTab === 'puppet' ? (infra?.puppetLogs || []) :
     activeTab === 'ansible' ? (infra?.configurationLogs || []) :
     (infra?.logs || []);
 
@@ -329,7 +273,7 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                   {deployment?.name}
                 </span>
               </div>
-              <p className="text-xs text-blue-200/60">Terraform AWS Provisioning, Ansible Configuration, Puppet Drift Control, Jenkins CI/CD & Nagios Monitoring</p>
+              <p className="text-xs text-blue-200/60">Terraform AWS Provisioning, Ansible Configuration, Jenkins CI/CD & Nagios Monitoring</p>
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -352,8 +296,8 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
 
-          {/* Overall Readiness & Multi-Stage Cards (5-Stage DevOps Pipeline) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          {/* Overall Readiness & Multi-Stage Cards (4-Stage DevOps Pipeline) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             {/* Stage 1: Terraform */}
             <div className={`p-3 rounded-xl border ${tfStatusConfig.border} ${tfStatusConfig.bg} relative`}>
               <div className="flex items-center justify-between mb-2">
@@ -426,67 +370,12 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
               )}
             </div>
 
-            {/* Stage 3: Puppet */}
-            <div className={`p-3 rounded-xl border ${puppetStatusConfig.border} ${puppetStatusConfig.bg} relative`}>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
-                  <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
-                  Stage 3: Puppet
-                </span>
-                <span className={`w-2.5 h-2.5 rounded-full ${puppetStatusConfig.color.replace('text-', 'bg-')} ${puppetStatusConfig.pulse ? 'animate-ping' : ''}`} />
-              </div>
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className={`font-bold text-xs ${puppetStatusConfig.color}`}>{puppetStatusConfig.label}</div>
-                  <div className="text-[10px] text-slate-400">State & Drift</div>
-                </div>
-                <div className="flex items-center gap-1">
-                  {infra?.puppetStatus === 'failed' && (
-                    <button
-                      onClick={handleRetryPuppet}
-                      disabled={actionLoading}
-                      className="px-2 py-0.5 text-xs font-semibold bg-mint-500 text-royal-950 rounded-lg hover:bg-mint-400 transition-colors flex items-center gap-1"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      Retry
-                    </button>
-                  )}
-                  {infra?.configurationStatus === 'configured' && infra?.puppetStatus !== 'applying' && (
-                    <button
-                      onClick={handleRunPuppet}
-                      disabled={actionLoading}
-                      className="px-2 py-0.5 text-xs font-semibold bg-amber-500 text-royal-950 rounded-lg hover:bg-amber-400 transition-colors flex items-center gap-1"
-                      title="Enforce desired state using masterless Puppet"
-                    >
-                      <Play className="w-3 h-3" />
-                      {infra?.puppetStatus === 'applied' ? 'Re-apply' : 'Apply'}
-                    </button>
-                  )}
-                </div>
-              </div>
-              {infra?.puppetStatus === 'applied' && (
-                <div className="mt-1.5 pt-1.5 border-t border-slate-800/60 flex items-center justify-between">
-                  <button
-                    onClick={handleSimulateDrift}
-                    disabled={actionLoading}
-                    className="text-[9px] font-semibold text-amber-300 hover:text-amber-200 underline decoration-dotted"
-                    title="Simulate drift on permissions and config to verify automated remediation"
-                  >
-                    Simulate Drift
-                  </button>
-                </div>
-              )}
-              {infra?.puppetError && (
-                <p className="text-[10px] text-red-300 mt-1.5 break-words">{infra.puppetError}</p>
-              )}
-            </div>
-
-            {/* Stage 4: Jenkins Remote Deployment */}
+            {/* Stage 3: Jenkins Remote Deployment */}
             <div className={`p-3 rounded-xl border ${jenkinsStatusConfig.border} ${jenkinsStatusConfig.bg} relative`}>
               <div className="flex items-center justify-between mb-2">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
                   <Rocket className="w-3.5 h-3.5 text-purple-400" />
-                  Stage 4: Jenkins
+                  Stage 3: Jenkins
                 </span>
                 <span className={`w-2.5 h-2.5 rounded-full ${jenkinsStatusConfig.color.replace('text-', 'bg-')} ${jenkinsStatusConfig.pulse ? 'animate-ping' : ''}`} />
               </div>
@@ -516,12 +405,12 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
               )}
             </div>
 
-            {/* Stage 5: Nagios Monitoring */}
+            {/* Stage 4: Nagios Monitoring */}
             <div className={`p-3 rounded-xl border ${nagiosStatusConfig.border} ${nagiosStatusConfig.bg} relative`}>
               <div className="flex items-center justify-between mb-2">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
                   <Activity className="w-3.5 h-3.5 text-cyan-400" />
-                  Stage 5: Nagios
+                  Stage 4: Nagios
                 </span>
                 <span className={`w-2.5 h-2.5 rounded-full ${nagiosStatusConfig.color.replace('text-', 'bg-')} ${nagiosStatusConfig.pulse ? 'animate-ping' : ''}`} />
               </div>
@@ -566,8 +455,6 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
           <div className={`p-3 rounded-xl border flex items-center justify-between ${
             currentRemoteStatus === 'running'
               ? 'border-mint-500/30 bg-mint-500/10 text-mint-300'
-              : infra?.puppetStatus === 'applied'
-              ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
               : isFullyReady
               ? 'border-purple-500/30 bg-purple-500/10 text-purple-300'
               : 'border-royal-800 bg-royal-900/40 text-blue-200/80'
@@ -578,15 +465,10 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                   <CheckCircle2 className="w-4 h-4 text-mint-400 shrink-0" />
                   <span>Pipeline complete! Application container is running live on dedicated EC2 node ({infra?.publicIp}).</span>
                 </>
-              ) : infra?.puppetStatus === 'applied' ? (
-                <>
-                  <ShieldCheck className="w-4 h-4 text-mint-400 shrink-0" />
-                  <span>Puppet desired state enforced & Docker verified! Ready for Stage 4 Jenkins application deployment.</span>
-                </>
               ) : isFullyReady ? (
                 <>
                   <Wrench className="w-4 h-4 text-mint-400 shrink-0" />
-                  <span>Infrastructure provisioned & Ansible configured! Ready for Puppet desired-state enforcement or Jenkins deployment.</span>
+                  <span>Infrastructure provisioned & Ansible configured! Jenkins application deployment pipeline is ready/running.</span>
                 </>
               ) : (
                 <>
@@ -735,17 +617,6 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                   Nagios Monitoring ({monitoringData?.services?.length || infra?.monitoringServices?.length || 0})
                 </button>
                 <button
-                  onClick={() => setActiveTab('puppet')}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
-                    activeTab === 'puppet'
-                      ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  Puppet Logs ({infra?.puppetLogs?.length || 0})
-                </button>
-                <button
                   onClick={() => setActiveTab('ansible')}
                   className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
                     activeTab === 'ansible'
@@ -771,8 +642,6 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
               <span className="text-[11px] text-slate-500 font-mono">
                 {activeTab === 'monitoring'
                   ? `Host: ${infra?.nagiosHostName || 'pending'}`
-                  : activeTab === 'puppet'
-                  ? `Manifest: ${infra?.puppetManifest || 'manifests/site.pp'}`
                   : activeTab === 'ansible'
                   ? `Playbook: ${infra?.ansiblePlaybook || 'configure-ec2.yml'}`
                   : `Workspace: ${infra?.stateIdentifier || 'pending'}`}
@@ -899,9 +768,7 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
               <div className="bg-black/80 border border-royal-800 rounded-xl p-4 font-mono text-xs h-64 overflow-y-auto space-y-1">
                 {!displayedLogs || displayedLogs.length === 0 ? (
                   <div className="text-slate-500 italic">
-                    {activeTab === 'puppet'
-                      ? 'No Puppet execution logs captured yet. Logs will appear when Puppet enforcement begins.'
-                      : activeTab === 'ansible'
+                    {activeTab === 'ansible'
                       ? 'No Ansible configuration logs captured yet. Logs will appear when configuration starts.'
                       : 'No Terraform provisioning logs captured yet.'}
                   </div>
@@ -932,8 +799,6 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
         <div className="p-4 border-t border-royal-800 bg-royal-900/60 flex items-center justify-between">
           <div className="text-xs text-slate-400 flex items-center gap-2">
             <span>Ansible: <code className="text-slate-300">{infra?.ansibleVersion || 'ready'}</code></span>
-            <span>•</span>
-            <span>Puppet: <code className={infra?.puppetStatus === 'applied' ? 'text-mint-400' : 'text-slate-300'}>{infra?.puppetStatus || 'pending'}</code></span>
             <span>•</span>
             <span>Nagios: <code className={infra?.monitoringStatus === 'healthy' ? 'text-mint-400' : infra?.monitoringStatus === 'registered' ? 'text-cyan-400' : 'text-slate-300'}>{infra?.monitoringStatus || 'pending'}</code></span>
             <span>•</span>

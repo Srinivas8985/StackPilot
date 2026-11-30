@@ -10,28 +10,20 @@ const {
   configureDedicatedInfrastructure,
   retryAnsibleConfiguration
 } = require('../services/ansibleService');
-const {
-  isPuppetAvailable,
-  applyPuppetConfiguration,
-  retryPuppetConfiguration,
-  simulateDriftAndRemediate
-} = require('../services/puppetService');
 const nagiosService = require('../services/nagiosService');
 
 // @route   GET /api/infrastructure/system-status
-// @desc    Check host Terraform, Ansible, Puppet & AWS preflight status
+// @desc    Check host Terraform, Ansible & AWS preflight status
 // @access  Private
 exports.getSystemStatus = async (req, res) => {
   try {
-    const [tfStatus, ansibleStatus, puppetStatus] = await Promise.all([
+    const [tfStatus, ansibleStatus] = await Promise.all([
       isTerraformAvailable(),
-      isAnsibleAvailable(),
-      isPuppetAvailable()
+      isAnsibleAvailable()
     ]);
     res.json({
       terraform: tfStatus,
       ansible: ansibleStatus,
-      puppet: puppetStatus,
       awsConfigured: Boolean(process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || process.env.AWS_ACCESS_KEY_ID)
     });
   } catch (err) {
@@ -423,174 +415,6 @@ exports.retryAnsibleConfigurationEndpoint = async (req, res) => {
     });
   } catch (err) {
     console.error('[InfrastructureController] Retry configuration error:', err);
-    res.status(400).json({ msg: err.message });
-  }
-};
-
-// ============================================================
-// PUPPET CONFIGURATION MANAGEMENT ENDPOINTS
-// ============================================================
-
-// @route   POST /api/infrastructure/:id/puppet/apply
-// @desc    Trigger Puppet desired-state enforcement on dedicated infrastructure
-// @access  Private
-exports.applyPuppet = async (req, res) => {
-  try {
-    const infra = await Infrastructure.findById(req.params.id);
-    if (!infra) {
-      return res.status(404).json({ msg: 'Infrastructure resource not found' });
-    }
-
-    // Verify ownership
-    if (infra.user.toString() !== req.user.id) {
-      return res.status(403).json({ msg: 'Not authorized to manage this infrastructure' });
-    }
-
-    // Verify prerequisites: Terraform PROVISIONED and Ansible configured
-    if (infra.status !== 'PROVISIONED') {
-      return res.status(400).json({
-        msg: `Cannot apply Puppet on infrastructure in status ${infra.status}. Terraform provisioning must be PROVISIONED first.`
-      });
-    }
-
-    if (infra.configurationStatus !== 'configured') {
-      return res.status(400).json({
-        msg: `Host configuration is ${infra.configurationStatus}. Ansible setup must be completed before enforcing Puppet desired state.`
-      });
-    }
-
-    if (infra.puppetStatus === 'applying') {
-      return res.status(409).json({
-        msg: 'Puppet configuration enforcement is already in progress for this infrastructure.'
-      });
-    }
-
-    // Trigger asynchronous execution so request responds promptly
-    applyPuppetConfiguration(infra._id, req.user.id).catch((err) => {
-      console.error(`[InfrastructureController] Background Puppet apply failed for ${infra._id}:`, err.message);
-    });
-
-    res.status(202).json({
-      msg: 'Puppet desired-state enforcement initiated',
-      infrastructureId: infra._id,
-      puppetStatus: 'applying'
-    });
-  } catch (err) {
-    console.error('[InfrastructureController] Apply Puppet error:', err);
-    res.status(400).json({ msg: err.message });
-  }
-};
-
-// @route   GET /api/infrastructure/:id/puppet/status
-// @desc    Get Puppet configuration status
-// @access  Private
-exports.getPuppetStatus = async (req, res) => {
-  try {
-    const infra = await Infrastructure.findById(req.params.id)
-      .select('user puppetStatus puppetStartedAt puppetCompletedAt puppetLastRunAt puppetError puppetVersion puppetManifest');
-
-    if (!infra) {
-      return res.status(404).json({ msg: 'Infrastructure resource not found' });
-    }
-
-    if (infra.user.toString() !== req.user.id) {
-      return res.status(403).json({ msg: 'Not authorized to inspect this status' });
-    }
-
-    res.json({
-      puppetStatus: infra.puppetStatus,
-      puppetStartedAt: infra.puppetStartedAt,
-      puppetCompletedAt: infra.puppetCompletedAt,
-      puppetLastRunAt: infra.puppetLastRunAt,
-      puppetError: infra.puppetError,
-      puppetVersion: infra.puppetVersion,
-      puppetManifest: infra.puppetManifest
-    });
-  } catch (err) {
-    console.error('[InfrastructureController] Get puppet status error:', err);
-    res.status(500).json({ msg: 'Server error', error: err.message });
-  }
-};
-
-// @route   GET /api/infrastructure/:id/puppet/logs
-// @desc    Get Puppet execution logs
-// @access  Private
-exports.getPuppetLogs = async (req, res) => {
-  try {
-    const infra = await Infrastructure.findById(req.params.id)
-      .select('user puppetLogs puppetStatus');
-
-    if (!infra) {
-      return res.status(404).json({ msg: 'Infrastructure resource not found' });
-    }
-
-    if (infra.user.toString() !== req.user.id) {
-      return res.status(403).json({ msg: 'Not authorized to inspect these logs' });
-    }
-
-    res.json({
-      status: infra.puppetStatus,
-      logs: infra.puppetLogs || []
-    });
-  } catch (err) {
-    console.error('[InfrastructureController] Get puppet logs error:', err);
-    res.status(500).json({ msg: 'Server error', error: err.message });
-  }
-};
-
-// @route   POST /api/infrastructure/:id/puppet/retry
-// @desc    Retry failed Puppet enforcement
-// @access  Private
-exports.retryPuppetEndpoint = async (req, res) => {
-  try {
-    const infra = await Infrastructure.findById(req.params.id);
-    if (!infra) {
-      return res.status(404).json({ msg: 'Infrastructure resource not found' });
-    }
-
-    if (infra.user.toString() !== req.user.id) {
-      return res.status(403).json({ msg: 'Not authorized' });
-    }
-
-    retryPuppetConfiguration(infra._id, req.user.id).catch((err) => {
-      console.error(`[InfrastructureController] Background Puppet retry failed for ${infra._id}:`, err.message);
-    });
-
-    res.status(202).json({
-      msg: 'Puppet configuration retry initiated',
-      infrastructureId: infra._id,
-      puppetStatus: 'pending'
-    });
-  } catch (err) {
-    console.error('[InfrastructureController] Retry Puppet error:', err);
-    res.status(400).json({ msg: err.message });
-  }
-};
-
-// @route   POST /api/infrastructure/:id/puppet/simulate-drift
-// @desc    Simulate controlled configuration drift and trigger remediation
-// @access  Private
-exports.simulatePuppetDriftEndpoint = async (req, res) => {
-  try {
-    const infra = await Infrastructure.findById(req.params.id);
-    if (!infra) {
-      return res.status(404).json({ msg: 'Infrastructure resource not found' });
-    }
-
-    if (infra.user.toString() !== req.user.id) {
-      return res.status(403).json({ msg: 'Not authorized' });
-    }
-
-    simulateDriftAndRemediate(infra._id, req.user.id).catch((err) => {
-      console.error(`[InfrastructureController] Background drift simulation failed for ${infra._id}:`, err.message);
-    });
-
-    res.status(202).json({
-      msg: 'Configuration drift simulation and automated remediation initiated',
-      infrastructureId: infra._id
-    });
-  } catch (err) {
-    console.error('[InfrastructureController] Drift simulation error:', err);
     res.status(400).json({ msg: err.message });
   }
 };

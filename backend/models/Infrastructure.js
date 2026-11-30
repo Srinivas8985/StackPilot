@@ -207,39 +207,6 @@ const infrastructureSchema = new mongoose.Schema({
     default: 'playbooks/configure-ec2.yml'
   },
 
-  // === Puppet Configuration Management & Drift Control Tracking ===
-  puppetStatus: {
-    type: String,
-    enum: ['pending', 'applying', 'applied', 'failed'],
-    default: 'pending',
-    index: true
-  },
-  puppetLogs: [infraLogEntrySchema],
-  puppetStartedAt: {
-    type: Date,
-    default: null
-  },
-  puppetCompletedAt: {
-    type: Date,
-    default: null
-  },
-  puppetLastRunAt: {
-    type: Date,
-    default: null
-  },
-  puppetError: {
-    type: String,
-    default: null
-  },
-  puppetVersion: {
-    type: String,
-    default: null
-  },
-  puppetManifest: {
-    type: String,
-    default: 'manifests/site.pp'
-  },
-
   // === Nagios Central Infrastructure & Application Monitoring ===
   monitoringStatus: {
     type: String,
@@ -276,12 +243,6 @@ infrastructureSchema.methods.pushLog = async function(message, type = 'info') {
 // Helper to push an Ansible configuration log entry
 infrastructureSchema.methods.pushConfigurationLog = async function(message, type = 'info') {
   this.configurationLogs.push({ message, type, timestamp: new Date() });
-  return this.save();
-};
-
-// Helper to push a Puppet configuration log entry
-infrastructureSchema.methods.pushPuppetLog = async function(message, type = 'info') {
-  this.puppetLogs.push({ message, type, timestamp: new Date() });
   return this.save();
 };
 

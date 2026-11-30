@@ -60,33 +60,6 @@ router.get('/:id/configuration-logs', auth, infrastructureController.getConfigur
 // @access  Private
 router.post('/:id/retry-configuration', auth, infrastructureController.retryAnsibleConfigurationEndpoint);
 
-// =============== PUPPET CONFIGURATION MANAGEMENT ROUTES ===============
-
-// @route   POST /api/infrastructure/:id/puppet/apply
-// @desc    Trigger Puppet desired-state enforcement
-// @access  Private
-router.post('/:id/puppet/apply', auth, infrastructureController.applyPuppet);
-
-// @route   GET /api/infrastructure/:id/puppet/status
-// @desc    Get Puppet execution status
-// @access  Private
-router.get('/:id/puppet/status', auth, infrastructureController.getPuppetStatus);
-
-// @route   GET /api/infrastructure/:id/puppet/logs
-// @desc    Get Puppet execution logs
-// @access  Private
-router.get('/:id/puppet/logs', auth, infrastructureController.getPuppetLogs);
-
-// @route   POST /api/infrastructure/:id/puppet/retry
-// @desc    Retry failed Puppet enforcement
-// @access  Private
-router.post('/:id/puppet/retry', auth, infrastructureController.retryPuppetEndpoint);
-
-// @route   POST /api/infrastructure/:id/puppet/simulate-drift
-// @desc    Simulate controlled configuration drift and remediate
-// @access  Private
-router.post('/:id/puppet/simulate-drift', auth, infrastructureController.simulatePuppetDriftEndpoint);
-
 // =============== NAGIOS MONITORING ROUTES ===============
 
 // @route   POST /api/infrastructure/:id/monitoring/register

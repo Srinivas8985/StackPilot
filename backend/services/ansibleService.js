@@ -6,6 +6,7 @@ const util = require('util');
 const execFilePromise = util.promisify(execFile);
 const Infrastructure = require('../models/Infrastructure');
 const Deployment = require('../models/Deployment');
+const { triggerDedicatedDeployment } = require('./jenkinsService');
 
 const ANSIBLE_PLAYBOOK_BIN = process.env.ANSIBLE_PLAYBOOK_PATH || 'ansible-playbook';
 const ANSIBLE_SOURCE_DIR = path.resolve(__dirname, '../../infrastructure/ansible');
@@ -98,11 +99,43 @@ async function prepareAnsibleWorkspace(infra, deployment) {
   const sshUser = infra.amiOs === 'ubuntu' ? 'ubuntu' : 'ec2-user';
   const privateKey = resolveSshPrivateKey(infra);
 
-  // Copy or reference ansible.cfg
-  const srcCfg = path.join(ANSIBLE_SOURCE_DIR, 'ansible.cfg');
+  // Write an ansible.cfg for this workspace with absolute paths so that
+  // role and playbook resolution works regardless of the working directory.
+  // Copying the source cfg and patching roles_path avoids the core bug:
+  //   roles_path = roles (relative) → resolves to the empty ansible workdir,
+  //   not to infrastructure/ansible/roles where the actual roles live.
+  const rolesAbsPath = path.join(ANSIBLE_SOURCE_DIR, 'roles');
+  const groupVarsAbsPath = path.join(ANSIBLE_SOURCE_DIR, 'group_vars');
   const destCfg = path.join(ansibleWorkDir, 'ansible.cfg');
-  if (fs.existsSync(srcCfg)) {
-    fs.copyFileSync(srcCfg, destCfg);
+  const cfgContent = [
+    '[defaults]',
+    `roles_path = ${rolesAbsPath}`,
+    'host_key_checking = False',
+    'retry_files_enabled = False',
+    'stdout_callback = yaml',
+    'timeout = 30',
+    'deprecation_warnings = False',
+    'interpreter_python = auto_silent',
+    '',
+    '[privilege_escalation]',
+    'become = True',
+    'become_method = sudo',
+    'become_user = root',
+    'become_ask_pass = False',
+    '',
+    '[ssh_connection]',
+    'pipelining = True',
+    'ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null',
+  ].join('\n');
+  fs.writeFileSync(destCfg, cfgContent, 'utf-8');
+
+  // Symlink group_vars into the workspace so Ansible can find shared variable
+  // definitions (system_packages_ubuntu, docker_group_users, etc.).
+  // group_vars/ is looked up relative to the inventory or playbook directory;
+  // placing it next to hosts.ini in the workspace is the most reliable location.
+  const destGroupVars = path.join(ansibleWorkDir, 'group_vars');
+  if (!fs.existsSync(destGroupVars) && fs.existsSync(groupVarsAbsPath)) {
+    fs.symlinkSync(groupVarsAbsPath, destGroupVars, 'dir');
   }
 
   // Generate deployment-specific isolated inventory
@@ -132,7 +165,10 @@ function runAnsibleProcess(workDir, args, onLog, timeoutMs = 600000) {
       ...process.env,
       ANSIBLE_CONFIG: path.join(workDir, 'ansible.cfg'),
       ANSIBLE_FORCE_COLOR: 'false',
-      ANSIBLE_HOST_KEY_CHECKING: 'false'
+      ANSIBLE_HOST_KEY_CHECKING: 'false',
+      // Ensure group_vars from the source directory are always visible,
+      // regardless of which directory ansible-playbook resolves relative paths from.
+      ANSIBLE_ROLES_PATH: path.join(ANSIBLE_SOURCE_DIR, 'roles')
     };
 
     const child = spawn(ANSIBLE_PLAYBOOK_BIN, args, {
@@ -303,23 +339,26 @@ async function configureDedicatedInfrastructure(infraId, userId = null) {
     infra.configurationError = null;
 
     // Update handoff metadata: explicitly flag readiness for remote Jenkins deployment
-    if (infra.ansibleHandoff) {
-      infra.ansibleHandoff.readyForJenkins = true;
-      infra.ansibleHandoff.configuredAt = new Date();
-      infra.markModified('ansibleHandoff');
+    if (!infra.ansibleHandoff) {
+      infra.ansibleHandoff = {};
     }
+    infra.ansibleHandoff.readyForJenkins = true;
+    infra.ansibleHandoff.configuredAt = new Date();
+    infra.markModified('ansibleHandoff');
 
     await infra.save();
 
-    // Mark deployment as running (fully configured and ready)
-    await Deployment.findByIdAndUpdate(deployment._id, {
-      status: 'running',
-      deploymentUrl: infra.applicationUrl
-    });
-
     await pushConfigLog(infraId, 'Ansible automated configuration completed successfully!', 'success');
     await pushConfigLog(infraId, `Docker Engine verified and operational on dedicated node ${infra.publicIp}`, 'success');
-    await pushConfigLog(infraId, 'Dedicated node is ready for Jenkins application deployment.', 'success');
+    await pushConfigLog(infraId, 'Workflow Handoff: Automatically triggering Jenkins application deployment pipeline...', 'info');
+
+    // Automatically trigger Jenkins deployment build (Terraform -> Ansible -> Jenkins -> Docker Build -> Deploy)
+    setImmediate(() => {
+      triggerDedicatedDeployment(deployment._id, infra.user).catch(async (jenkinsErr) => {
+        console.error(`[AnsibleService] Auto Jenkins trigger error for ${deployment._id}:`, jenkinsErr.message);
+        await pushConfigLog(infraId, `Failed to auto-trigger Jenkins deployment: ${jenkinsErr.message}`, 'error');
+      });
+    });
 
   } catch (err) {
     console.error(`[AnsibleService] Configuration failed for ${infraId}:`, err);

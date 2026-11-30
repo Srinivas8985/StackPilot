@@ -93,20 +93,7 @@ async function runTests() {
     assert(servicesCfg.includes('service_description     Docker Daemon'), 'Missing Docker Daemon service');
   });
 
-  // ── TEST 3: Puppet NRPE Integration Check ───────────────────────
-  test('Puppet monitoring module declares NRPE agent and check commands', () => {
-    const puppetMonitoringPath = path.resolve(__dirname, '../../infrastructure/puppet/modules/stackpilot/manifests/monitoring.pp');
-    assert(fs.existsSync(puppetMonitoringPath), 'Puppet monitoring.pp does not exist');
-    const content = fs.readFileSync(puppetMonitoringPath, 'utf8');
-
-    assert(content.includes('server_port=5666'), 'NRPE config must expose port 5666');
-    assert(content.includes('command[check_load]'), 'Missing check_load in NRPE');
-    assert(content.includes('command[check_disk]'), 'Missing check_disk in NRPE');
-    assert(content.includes('command[check_mem]'), 'Missing check_mem in NRPE');
-    assert(content.includes('command[check_docker]'), 'Missing check_docker in NRPE');
-  });
-
-  // ── TEST 4: Infrastructure Model Schema Verification ───────────
+  // ── TEST 3: Infrastructure Model Schema Verification ───────────
   test('Infrastructure schema contains Nagios monitoring tracking fields', () => {
     const schemaPaths = Infrastructure.schema.paths;
     assert(schemaPaths['monitoringStatus'], 'Missing monitoringStatus in Infrastructure schema');
