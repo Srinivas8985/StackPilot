@@ -300,7 +300,7 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
   const isFullyReady = infra?.status === 'PROVISIONED' && infra?.configurationStatus === 'configured';
   const sshUser = infra?.amiOs === 'ubuntu' ? 'ubuntu' : 'ec2-user';
   const sshCmd = infra?.publicIp
-    ? `ssh -i <your-key.pem> ${sshUser}@${infra.publicIp}`
+    ? `ssh -i ${infra.sshKeyName ? `~/.ssh/${infra.sshKeyName}.pem` : '<your-key.pem>'} ${sshUser}@${infra.publicIp}`
     : 'Waiting for Public IP...';
 
   const displayedLogs =

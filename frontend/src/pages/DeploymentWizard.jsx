@@ -441,16 +441,20 @@ export default function DeploymentWizard() {
                       </div>
 
                       <div>
-                        <label className="block text-xs font-medium text-slate-300 mb-1">AWS EC2 Key Pair (Optional)</label>
+                        <label className="block text-xs font-medium text-slate-300 mb-1">
+                          AWS EC2 Key Pair Name
+                          <span className="ml-1 text-amber-400" title="Required for Ansible SSH configuration">*</span>
+                        </label>
                         <input
                           type="text"
                           value={infrastructureConfig.sshKeyName}
                           onChange={e => setInfrastructureConfig({ ...infrastructureConfig, sshKeyName: e.target.value })}
                           className={inputClass + " font-mono text-xs"}
-                          placeholder="e.g. my-aws-key-pair"
+                          placeholder="stackpilot-demo-key"
                         />
                         <span className="text-[10px] text-blue-200/60 block mt-1">
-                          Key pair name already registered in your AWS region.
+                          AWS Key Pair name registered in your selected region. Required for Ansible to SSH into the EC2 instance.
+                          Leave blank to use the default key (<code className="font-mono">stackpilot-demo-key</code>).
                         </span>
                       </div>
                     </div>

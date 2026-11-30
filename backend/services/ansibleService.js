@@ -251,7 +251,29 @@ async function configureDedicatedInfrastructure(infraId, userId = null) {
     if (privateKey) {
       await pushConfigLog(infraId, `Using SSH private key: ${path.basename(privateKey)}`, 'info');
     } else {
-      await pushConfigLog(infraId, `Note: No explicit SSH private key file matched for keyName '${infra.sshKeyName}'. Attempting default SSH agent/environment.`, 'warning');
+      // Build a detailed, actionable error message
+      const keyName = infra.sshKeyName || '(not set)';
+      const searchedDirs = [
+        process.env.SSH_KEYS_DIR,
+        path.join(os.homedir(), '.ssh'),
+        '/root/.ssh'
+      ].filter(Boolean).join(', ');
+      const errMsg =
+        `Cannot connect to ${infra.publicIp} via SSH: no private key file found.\n` +
+        `  Key pair name on record: ${keyName}\n` +
+        `  Searched directories: ${searchedDirs}\n` +
+        `  SSH_PRIVATE_KEY_PATH env var: ${process.env.SSH_PRIVATE_KEY_PATH || '(not set)'}\n` +
+        `To fix:\n` +
+        `  1. Place your private key file in ~/.ssh/${keyName}.pem (or ~/.ssh/${keyName})\n` +
+        `     and ensure it has permissions 0600 (chmod 600 ~/.ssh/${keyName}.pem)\n` +
+        `  2. Or set the SSH_PRIVATE_KEY_PATH environment variable to the absolute path of your .pem file.\n` +
+        `  3. Or set SSH_KEYS_DIR to the directory that contains the key file.`;
+      await pushConfigLog(infraId, errMsg, 'error');
+      infra.configurationStatus = 'failed';
+      infra.configurationError = errMsg;
+      await infra.save();
+      await Deployment.findByIdAndUpdate(deployment._id, { status: 'failed' });
+      return;
     }
 
     const playbookFile = path.join(ANSIBLE_SOURCE_DIR, 'playbooks', 'configure-ec2.yml');

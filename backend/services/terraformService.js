@@ -81,6 +81,20 @@ async function prepareWorkspace(infra, deployment) {
     }
   }
 
+  // Resolve SSH key name — require an explicit key; fall back to env-configured default.
+  // An empty key_name causes Terraform to create an instance with NO key pair,
+  // which then makes Ansible fail with "Permission denied (publickey)".
+  const DEFAULT_SSH_KEY = process.env.DEFAULT_SSH_KEY_NAME || 'stackpilot-demo-key';
+  const resolvedSshKeyName = (infra.sshKeyName && infra.sshKeyName.trim())
+    ? infra.sshKeyName.trim()
+    : DEFAULT_SSH_KEY;
+
+  // Persist the resolved key name back to the document so Ansible can use it
+  if (!infra.sshKeyName || !infra.sshKeyName.trim()) {
+    infra.sshKeyName = resolvedSshKeyName;
+    // Will be saved with terraformWorkingDir below
+  }
+
   // Safe parameters via JSON to prevent shell injection or syntax issues
   const tfvars = {
     aws_region: infra.awsRegion || 'us-east-1',
@@ -92,7 +106,7 @@ async function prepareWorkspace(infra, deployment) {
     app_port: infra.applicationPort || deployment.buildConfig?.exposedPort || 3000,
     ssh_allowed_cidr: infra.sshAllowedCidr || '0.0.0.0/0',
     app_allowed_cidr: infra.appAllowedCidr || '0.0.0.0/0',
-    ssh_key_name: infra.sshKeyName || '',
+    ssh_key_name: resolvedSshKeyName,
     root_volume_size: 20,
     resource_tags: {
       DeploymentName: deployment.name || 'unnamed',
@@ -212,6 +226,19 @@ async function provisionDedicatedInfrastructure(infraId) {
 
     const workDir = await prepareWorkspace(infra, deployment);
     await pushInfraLog(infraId, `Isolated Terraform workspace created: ${workDir}`, 'info');
+
+    // Re-fetch infra after prepareWorkspace (which may have updated sshKeyName default)
+    infra = await Infrastructure.findById(infraId).populate('deployment');
+    if (infra.sshKeyName) {
+      await pushInfraLog(infraId, `SSH key pair configured: ${infra.sshKeyName}`, 'info');
+    } else {
+      await pushInfraLog(infraId,
+        'WARNING: No SSH key pair configured. The EC2 instance will be created WITHOUT an SSH key pair. ' +
+        'Ansible configuration will not be able to connect via SSH. ' +
+        'Set sshKeyName on the infrastructure record or configure DEFAULT_SSH_KEY_NAME in the environment.',
+        'warning'
+      );
+    }
 
     const logCallback = (msg, type) => pushInfraLog(infraId, msg, type);
 
