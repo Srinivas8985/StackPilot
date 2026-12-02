@@ -437,6 +437,7 @@ exports.getDeployments = async (req, res) => {
     const deployments = await Deployment.find({ user: req.user.id })
       .populate('infrastructure')
       .sort({ createdAt: -1 });
+    await Promise.all(deployments.map((d) => jenkinsService.syncDeploymentBuildStatus(d)));
     res.json(deployments);
   } catch (err) {
     console.error(err.message);
@@ -837,7 +838,8 @@ exports.updateRuntime = async (req, res) => {
       buildStatus,
       redeployedAt,
       deploymentMode,
-      targetHost
+      targetHost,
+      jenkinsBuildNumber
     } = req.body;
 
     if (!deploymentId) {
@@ -886,6 +888,9 @@ exports.updateRuntime = async (req, res) => {
 
     if (lastCommitSha) deployment.lastCommitSha = lastCommitSha;
     if (buildStatus) deployment.jenkinsBuildStatus = buildStatus;
+    if (jenkinsBuildNumber !== undefined && jenkinsBuildNumber !== null) {
+      deployment.jenkinsBuildNumber = Number(jenkinsBuildNumber) || deployment.jenkinsBuildNumber;
+    }
 
     // Create redeploy history entry
     deployment.redeployCount = (deployment.redeployCount || 0) + 1;
@@ -893,7 +898,8 @@ exports.updateRuntime = async (req, res) => {
       triggeredAt: redeployedAt || new Date(),
       trigger: isDedicated ? 'jenkins-dedicated' : 'jenkins',
       commitSha: lastCommitSha || deployment.lastCommitSha,
-      status: buildStatus === 'success' ? 'success' : 'failed'
+      status: buildStatus === 'success' ? 'success' : 'failed',
+      jenkinsBuildNumber: deployment.jenkinsBuildNumber || null
     });
 
     await deployment.save();
@@ -901,6 +907,9 @@ exports.updateRuntime = async (req, res) => {
     res.json(deployment);
   } catch (err) {
     console.error('[Update Runtime API Error]', err.message);
+    if (err.name === 'ValidationError') {
+      return res.status(400).json({ msg: 'Deployment validation failed', error: err.message });
+    }
     res.status(500).json({ msg: 'Server error updating runtime' });
   }
 };
@@ -948,8 +957,9 @@ exports.handleGitHubWebhook = async (req, res) => {
     console.log(`[Webhook] Push detected on ${repoUrl} branch ${branch}`);
 
     // 2. Find all deployments tracking this repo & branch with autoDeployEnabled
+    const escapedFullName = (repository.full_name || repository.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const deployments = await Deployment.find({
-      repoUrl: { $regex: new RegExp(repository.name, 'i') },
+      repoUrl: { $regex: new RegExp(escapedFullName, 'i') },
       branch: branch,
       autoDeployEnabled: true
     });
@@ -958,16 +968,26 @@ exports.handleGitHubWebhook = async (req, res) => {
       return res.status(200).json({ msg: 'No active auto-deployments for this repo/branch' });
     }
 
-    // 3. Trigger deployments
+    // 3. Trigger deployments (preserving shared vs dedicated isolation)
+    let triggeredCount = 0;
     for (const dep of deployments) {
       if (dep.lastCommitSha === commitSha) {
         console.log(`[Webhook] Skipping ${dep.name}, already on commit ${commitSha}`);
         continue;
       }
 
-      console.log(`[Webhook] Triggering redeploy for ${dep.name}`);
+      const isDedicated = dep.deploymentMode === 'dedicated' || Boolean(dep.infrastructure);
+      if (
+        isDedicated &&
+        ['building', 'transferring', 'deploying'].includes(dep.remoteDeploymentStatus)
+      ) {
+        console.log(`[Webhook] Skipping ${dep.name}, dedicated deployment already in progress`);
+        continue;
+      }
 
-      // Update DB
+      console.log(`[Webhook] Triggering redeploy for ${dep.name} (mode: ${isDedicated ? 'dedicated' : 'shared'})`);
+
+      // Update commit tracking before triggering Jenkins
       dep.lastCommitSha = commitSha;
       dep.lastCheckedAt = new Date();
       await dep.save();
@@ -982,19 +1002,49 @@ exports.handleGitHubWebhook = async (req, res) => {
         }
       });
 
-      // Trigger Jenkins (or internal redeploy)
-      await jenkinsService.triggerBuild({
-        deploymentId: dep._id.toString(),
-        repoUrl: dep.repoUrl,
-        branch: dep.branch,
-        projectType: dep.projectType || 'auto',
-        deployFolder: dep.deployFolder || '.',
-        port: dep.port || 3000
-      });
-      console.log(`[Webhook] Jenkins Triggered for ${dep.name}`);
+      try {
+        if (isDedicated) {
+          await jenkinsService.triggerDedicatedDeployment(dep._id, dep.user);
+        } else {
+          const result = await jenkinsService.triggerBuild({
+            deploymentId: dep._id.toString(),
+            repoUrl: dep.repoUrl,
+            branch: dep.branch,
+            projectType: dep.projectType || 'auto',
+            deployFolder: dep.deployFolder || '.',
+            port: dep.port || 3000,
+            containerName: `sp-${dep._id}`,
+            imageName: `stackpilot-${dep._id}`.toLowerCase(),
+            deploymentMode: 'shared',
+            envVars: dep.envVars
+          });
+          if (!result.queued) {
+            throw new Error('Failed to queue shared Jenkins build');
+          }
+          await Deployment.findByIdAndUpdate(dep._id, {
+            status: 'building',
+            jenkinsBuildStatus: 'queued',
+            jenkinsBuildNumber: null,
+            jenkinsBuildUrl: result.queueUrl || null
+          });
+        }
+        triggeredCount++;
+        console.log(`[Webhook] Jenkins Triggered for ${dep.name} (${isDedicated ? 'dedicated' : 'shared'})`);
+      } catch (triggerErr) {
+        console.error(`[Webhook] Failed to trigger ${dep.name}:`, triggerErr.message);
+        await Deployment.findByIdAndUpdate(dep._id, {
+          $push: {
+            logs: {
+              message: `GitHub Webhook redeploy failed: ${triggerErr.message}`,
+              type: 'error',
+              timestamp: new Date()
+            }
+          }
+        });
+      }
     }
 
-    res.status(200).json({ msg: `Webhook processed, triggered ${deployments.length} deployments` });
+    res.status(200).json({ msg: `Webhook processed, triggered ${triggeredCount} deployments` });
 
   } catch (err) {
     console.error('[Webhook Error]', err.message);

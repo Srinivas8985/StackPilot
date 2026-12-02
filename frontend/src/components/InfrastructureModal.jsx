@@ -418,19 +418,19 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                   {isFullyReady && (
                     <button
                       onClick={handleTriggerRemoteDeploy}
-                      disabled={actionLoading || currentRemoteStatus === 'building' || currentRemoteStatus === 'deploying' || currentRemoteStatus === 'transferring'}
+                      disabled={actionLoading || ['queued', 'building', 'deploying', 'transferring'].includes(effectiveJenkinsStatus)}
                       className="px-2 py-0.5 text-xs font-semibold bg-purple-500 text-white rounded-lg hover:bg-purple-400 transition-colors flex items-center gap-1 disabled:opacity-50"
                       title="Trigger Jenkins deployment directly to this provisioned node"
                     >
                       <Play className="w-3 h-3" />
-                      {currentRemoteStatus === 'running' ? 'Redeploy' : currentRemoteStatus === 'failed' ? 'Retry' : 'Deploy'}
+                      {effectiveJenkinsStatus === 'running' ? 'Redeploy' : effectiveJenkinsStatus === 'failed' ? 'Retry' : 'Deploy'}
                     </button>
                   )}
                 </div>
               </div>
-              {currentDep?.targetHost && (
+              {(currentDep?.targetHost || currentDep?.jenkinsBuildNumber) && (
                 <div className="text-[9px] text-slate-400 mt-1.5 font-mono truncate">
-                  Port: {currentDep.port || 3000}
+                  {currentDep?.jenkinsBuildNumber ? `Build #${currentDep.jenkinsBuildNumber} • ` : ''}Port: {currentDep?.port || 3000}
                 </div>
               )}
             </div>
@@ -483,22 +483,33 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
 
           {/* Overall Readiness Indicator */}
           <div className={`p-3 rounded-xl border flex items-center justify-between ${
-            currentRemoteStatus === 'running'
+            effectiveJenkinsStatus === 'running'
               ? 'border-mint-500/30 bg-mint-500/10 text-mint-300'
+              : effectiveJenkinsStatus === 'failed'
+              ? 'border-red-500/30 bg-red-500/10 text-red-300'
               : isFullyReady
               ? 'border-purple-500/30 bg-purple-500/10 text-purple-300'
               : 'border-royal-800 bg-royal-900/40 text-blue-200/80'
           }`}>
             <div className="flex items-center gap-2 text-xs font-medium">
-              {currentRemoteStatus === 'running' ? (
+              {effectiveJenkinsStatus === 'running' ? (
                 <>
                   <CheckCircle2 className="w-4 h-4 text-mint-400 shrink-0" />
                   <span>Pipeline complete! Application container is running live on dedicated EC2 node ({infra?.publicIp}).</span>
                 </>
+              ) : effectiveJenkinsStatus === 'failed' ? (
+                <>
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>Jenkins deployment failed. Check Jenkins build logs or click Retry on Stage 3.</span>
+                </>
               ) : isFullyReady ? (
                 <>
                   <Wrench className="w-4 h-4 text-mint-400 shrink-0" />
-                  <span>Infrastructure provisioned & Ansible configured! Jenkins application deployment pipeline is ready/running.</span>
+                  <span>
+                    {['queued', 'building', 'transferring', 'deploying'].includes(effectiveJenkinsStatus)
+                      ? `Infrastructure provisioned & Ansible configured! Jenkins build${currentDep?.jenkinsBuildNumber ? ` #${currentDep.jenkinsBuildNumber}` : ''} is currently running...`
+                      : 'Infrastructure provisioned & Ansible configured! Ready for Jenkins application deployment.'}
+                  </span>
                 </>
               ) : (
                 <>

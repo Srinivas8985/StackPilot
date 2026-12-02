@@ -202,11 +202,13 @@ async function triggerDedicatedDeployment(deploymentId, userId) {
   const port = deployment.port || deployment.buildConfig?.exposedPort || infra.applicationPort || 3000;
   const sshCredentialId = process.env.JENKINS_SSH_CREDENTIAL_ID || 'stackpilot-dedicated-key';
 
-  // 8. Update deployment state for tracking
+  // 8. Update deployment state for tracking (reset previous build number so status sync never reads stale builds)
   deployment.status = 'building';
   deployment.targetHost = targetHost;
   deployment.remoteDeploymentStatus = 'building';
   deployment.jenkinsBuildStatus = 'queued';
+  deployment.jenkinsBuildNumber = null;
+  deployment.jenkinsBuildUrl = null;
   deployment.logs.push({
     timestamp: new Date(),
     message: `Triggering Jenkins remote deployment to dedicated host ${targetHost} (user: ${sshUser}, port: ${port})`,
@@ -440,6 +442,24 @@ async function syncDeploymentBuildStatus(deployment) {
           deployment.deploymentUrl = `http://${deployment.targetHost}:${activePort}`;
         }
       }
+      deployment.redeployHistory = deployment.redeployHistory || [];
+      if (!deployment.redeployHistory.some((h) => h.jenkinsBuildNumber === buildNumber)) {
+        deployment.redeployCount = (deployment.redeployCount || 0) + 1;
+        deployment.redeployHistory.push({
+          triggeredAt: new Date(),
+          trigger: deployment.deploymentMode === 'dedicated' ? 'jenkins-dedicated' : 'jenkins',
+          commitSha: deployment.lastCommitSha || null,
+          status: 'success',
+          jenkinsBuildNumber: buildNumber,
+          duration: buildInfo.duration || null
+        });
+      }
+      deployment.logs = deployment.logs || [];
+      deployment.logs.push({
+        timestamp: new Date(),
+        message: `Jenkins build #${buildNumber} completed successfully`,
+        type: 'success'
+      });
       await deployment.save();
     } else if (['FAILURE', 'ABORTED', 'UNSTABLE'].includes(buildInfo.result)) {
       deployment.jenkinsBuildStatus = 'failed';
@@ -447,6 +467,24 @@ async function syncDeploymentBuildStatus(deployment) {
       if (deployment.deploymentMode === 'dedicated') {
         deployment.remoteDeploymentStatus = 'failed';
       }
+      deployment.redeployHistory = deployment.redeployHistory || [];
+      if (!deployment.redeployHistory.some((h) => h.jenkinsBuildNumber === buildNumber)) {
+        deployment.redeployCount = (deployment.redeployCount || 0) + 1;
+        deployment.redeployHistory.push({
+          triggeredAt: new Date(),
+          trigger: deployment.deploymentMode === 'dedicated' ? 'jenkins-dedicated' : 'jenkins',
+          commitSha: deployment.lastCommitSha || null,
+          status: 'failed',
+          jenkinsBuildNumber: buildNumber,
+          duration: buildInfo.duration || null
+        });
+      }
+      deployment.logs = deployment.logs || [];
+      deployment.logs.push({
+        timestamp: new Date(),
+        message: `Jenkins build #${buildNumber} failed with result: ${buildInfo.result}`,
+        type: 'error'
+      });
       await deployment.save();
     }
   } catch (err) {

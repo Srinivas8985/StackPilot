@@ -101,6 +101,19 @@ async function pollOnce() {
           console.log(`[Polling] ${dep.name}: NEW commit detected! ${dep.lastCommitSha.slice(0, 7)} → ${commit.sha.slice(0, 7)}`);
 
           dep.lastCommitSha = commit.sha;
+          await dep.save();
+
+          const isDedicated = dep.deploymentMode === 'dedicated' || Boolean(dep.infrastructure);
+          if (isDedicated) {
+            const { triggerDedicatedDeployment } = require('./jenkinsService');
+            try {
+              await triggerDedicatedDeployment(dep._id, dep.user);
+            } catch (err) {
+              console.error(`[Polling] Dedicated redeploy failed for ${dep.name}:`, err.message);
+            }
+            continue;
+          }
+
           dep.redeployCount = (dep.redeployCount || 0) + 1;
           dep.redeployHistory.push({
             triggeredAt: new Date(),
@@ -110,7 +123,7 @@ async function pollOnce() {
           });
           await dep.save();
 
-          // Trigger Jenkins
+          // Trigger Jenkins (shared mode)
           const result = await triggerBuild({
             deploymentId: dep._id.toString(),
             repoUrl: dep.repoUrl,

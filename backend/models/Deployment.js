@@ -8,7 +8,11 @@ const logEntrySchema = new mongoose.Schema({
 
 const redeployHistorySchema = new mongoose.Schema({
   triggeredAt: { type: Date, default: Date.now },
-  trigger: { type: String, enum: ['manual', 'auto', 'jenkins', 'admin'], default: 'manual' },
+  trigger: {
+    type: String,
+    enum: ['manual', 'auto', 'webhook', 'jenkins', 'jenkins-dedicated', 'admin'],
+    default: 'manual'
+  },
   commitSha: { type: String, default: null },
   status: { type: String, enum: ['queued', 'building', 'success', 'failed'], default: 'queued' },
   jenkinsBuildNumber: { type: Number, default: null },
