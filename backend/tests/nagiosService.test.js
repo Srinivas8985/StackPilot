@@ -464,6 +464,108 @@ servicestatus {
     fs.rmSync(TEST_NAGIOS_DIR, { recursive: true, force: true });
   });
 
+  // ── TEST 13: Idempotent Retry & Existing Infrastructure Registration ──
+  await asyncTest('Supports idempotent retry and registration of existing infrastructure', async () => {
+    const origFind = Infrastructure.findById;
+    const existingInfraDoc = {
+      _id: mockInfraId,
+      user: mockUserId,
+      status: 'PROVISIONED',
+      configurationStatus: 'configured',
+      monitoringStatus: 'unavailable',
+      monitoringError: 'Previous transient error',
+      publicIp: '54.210.12.34',
+      applicationPort: 4000,
+      deployment: { _id: mockDeploymentId, name: 'legacy-app' },
+      save: async function() { return this; },
+      pushLog: async () => {}
+    };
+    Infrastructure.findById = () => ({ populate: async () => existingInfraDoc });
+
+    try {
+      const first = await nagiosService.registerHost(mockInfraId, mockUserId);
+      assert.strictEqual(first.status, 'registered');
+      assert.strictEqual(existingInfraDoc.monitoringError, null);
+
+      const second = await nagiosService.registerHost(mockInfraId, mockUserId);
+      assert.strictEqual(second.status, 'registered');
+      assert.strictEqual(second.hostName, first.hostName);
+    } finally {
+      Infrastructure.findById = origFind;
+      fs.rmSync(TEST_NAGIOS_DIR, { recursive: true, force: true });
+    }
+  });
+
+  // ── TEST 14: Validation Failure Rollback & Error Persistence ───
+  await asyncTest('Restores previous config and persists monitoringError on validation failure', async () => {
+    const origFind = Infrastructure.findById;
+    const hostName = nagiosService.getNagiosHostName(mockInfraId);
+    const hostCfgPath = path.join(nagiosService.NAGIOS_HOSTS_DIR, `${hostName}.cfg`);
+
+    fs.mkdirSync(nagiosService.NAGIOS_HOSTS_DIR, { recursive: true });
+    fs.writeFileSync(hostCfgPath, 'define host {\n  host_name previous\n}\n', 'utf8');
+
+    // Create a broken unrelated cfg file so validateNagiosConfig() fails
+    const badFile = path.join(nagiosService.NAGIOS_HOSTS_DIR, 'broken-other.cfg');
+    fs.writeFileSync(badFile, 'define host { unbalanced', 'utf8');
+
+    const infraDoc = {
+      _id: mockInfraId,
+      user: mockUserId,
+      status: 'PROVISIONED',
+      configurationStatus: 'configured',
+      publicIp: '54.210.12.34',
+      applicationPort: 3000,
+      deployment: { _id: mockDeploymentId, name: 'rollback-app' },
+      save: async function() { return this; },
+      pushLog: async () => {}
+    };
+    Infrastructure.findById = () => ({ populate: async () => infraDoc });
+
+    try {
+      await nagiosService.registerHost(mockInfraId, mockUserId);
+      assert.fail('Expected validation failure');
+    } catch (err) {
+      assert(err.message.includes('Syntax error'), `Expected syntax error, got: ${err.message}`);
+      assert.strictEqual(infraDoc.monitoringStatus, 'unavailable');
+      assert(infraDoc.monitoringError.includes('Syntax error'));
+      assert.strictEqual(fs.readFileSync(hostCfgPath, 'utf8'), 'define host {\n  host_name previous\n}\n');
+    } finally {
+      Infrastructure.findById = origFind;
+      fs.rmSync(TEST_NAGIOS_DIR, { recursive: true, force: true });
+    }
+  });
+
+  // ── TEST 15: Missing Infrastructure & Invalid Public IP ────────
+  await asyncTest('Rejects missing infrastructure and non-IPv4 targets', async () => {
+    const origFind = Infrastructure.findById;
+    Infrastructure.findById = () => ({ populate: async () => null });
+    try {
+      await nagiosService.registerHost(mockInfraId, mockUserId);
+      assert.fail('Expected not found error');
+    } catch (err) {
+      assert(err.message.includes('not found'));
+    }
+
+    Infrastructure.findById = () => ({
+      populate: async () => ({
+        _id: mockInfraId,
+        user: mockUserId,
+        status: 'PROVISIONED',
+        configurationStatus: 'configured',
+        publicIp: 'not-an-ip'
+      })
+    });
+    try {
+      await nagiosService.registerHost(mockInfraId, mockUserId);
+      assert.fail('Expected invalid IP error');
+    } catch (err) {
+      assert(err.message.includes('not a valid IPv4 address'));
+    } finally {
+      Infrastructure.findById = origFind;
+    }
+  });
+
   console.log('\n====================================================');
   console.log(`Test Results: ${passed} passed, ${failed} failed`);
   console.log('====================================================\n');

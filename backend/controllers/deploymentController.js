@@ -906,10 +906,11 @@ exports.updateRuntime = async (req, res) => {
 
     // Auto-register dedicated EC2 host with Nagios Core 4 after successful Jenkins deployment
     if (isDedicated && (buildStatus === 'success' || status === 'running') && deployment.infrastructure) {
+      const infraRef = deployment.infrastructure._id || deployment.infrastructure;
       setImmediate(() => {
         const nagiosService = require('../services/nagiosService');
-        nagiosService.registerHost(deployment.infrastructure, deployment.user).catch((nagErr) => {
-          console.warn(`[Update Runtime] Auto Nagios registration note for ${deployment.infrastructure}: ${nagErr.message}`);
+        nagiosService.registerHost(infraRef, deployment.user).catch((nagErr) => {
+          console.warn(`[Update Runtime] Auto Nagios registration failed for ${infraRef}: ${nagErr.message}`);
         });
       });
     }

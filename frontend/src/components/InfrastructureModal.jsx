@@ -450,7 +450,7 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                   <div className="text-[10px] text-slate-400">NRPE & Checks</div>
                 </div>
                 <div className="flex items-center gap-1">
-                  {isFullyReady && (infra?.monitoringStatus === 'pending' || !infra?.monitoringStatus) && (
+                  {isFullyReady && (!infra?.monitoringStatus || ['pending', 'unavailable'].includes(infra.monitoringStatus)) && (
                     <button
                       onClick={handleRegisterMonitoring}
                       disabled={actionLoading}
@@ -458,10 +458,10 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                       title="Register dedicated host with Nagios Core"
                     >
                       <Play className="w-3 h-3" />
-                      Register
+                      {infra?.monitoringStatus === 'unavailable' ? 'Retry' : 'Register'}
                     </button>
                   )}
-                  {infra?.monitoringStatus && infra?.monitoringStatus !== 'pending' && (
+                  {infra?.monitoringStatus && !['pending', 'unavailable'].includes(infra.monitoringStatus) && (
                     <button
                       onClick={() => { setActiveTab('monitoring'); fetchMonitoringStatus(); }}
                       className="px-2 py-0.5 text-xs font-semibold bg-royal-800 text-slate-200 rounded-lg hover:bg-royal-700 transition-colors flex items-center gap-1"
@@ -477,6 +477,9 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                 <div className="text-[9px] text-slate-400 mt-1.5 font-mono truncate">
                   {infra.nagiosHostName}
                 </div>
+              )}
+              {infra?.monitoringError && (
+                <p className="text-[10px] text-red-300 mt-1.5 break-words">{infra.monitoringError}</p>
               )}
             </div>
           </div>
@@ -728,7 +731,7 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                       <RefreshCw className={`w-3 h-3 ${monitoringLoading ? 'animate-spin' : ''}`} />
                       Refresh Checks
                     </button>
-                    {infra?.monitoringStatus && infra?.monitoringStatus !== 'pending' ? (
+                    {infra?.monitoringStatus && !['pending', 'unavailable'].includes(infra.monitoringStatus) ? (
                       <button
                         onClick={handleDeregisterMonitoring}
                         disabled={actionLoading}
@@ -744,11 +747,18 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                         className="px-2.5 py-1 text-xs font-semibold bg-cyan-500 text-royal-950 hover:bg-cyan-400 rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-50"
                       >
                         <Play className="w-3 h-3" />
-                        Register with Nagios
+                        {infra?.monitoringStatus === 'unavailable' ? 'Retry Registration' : 'Register with Nagios'}
                       </button>
                     )}
                   </div>
                 </div>
+
+                {(infra?.monitoringError || monitoringData?.error) && (
+                  <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <div className="break-words">{infra?.monitoringError || monitoringData?.error}</div>
+                  </div>
+                )}
 
                 {/* Service Checks Grid */}
                 {(!monitoringData?.services && (!infra?.monitoringServices || infra.monitoringServices.length === 0)) ? (
