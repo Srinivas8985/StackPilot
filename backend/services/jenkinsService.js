@@ -461,6 +461,15 @@ async function syncDeploymentBuildStatus(deployment) {
         type: 'success'
       });
       await deployment.save();
+
+      if (deployment.deploymentMode === 'dedicated' && deployment.infrastructure) {
+        setImmediate(() => {
+          const nagiosService = require('./nagiosService');
+          nagiosService.registerHost(deployment.infrastructure, deployment.user).catch((nagErr) => {
+            console.warn(`[JenkinsSync] Auto Nagios registration note for ${deployment.infrastructure}: ${nagErr.message}`);
+          });
+        });
+      }
     } else if (['FAILURE', 'ABORTED', 'UNSTABLE'].includes(buildInfo.result)) {
       deployment.jenkinsBuildStatus = 'failed';
       deployment.status = 'failed';

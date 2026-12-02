@@ -105,6 +105,7 @@ async function prepareWorkspace(infra, deployment) {
     environment: deployment.environment || 'development',
     app_port: infra.applicationPort || deployment.buildConfig?.exposedPort || 3000,
     ssh_allowed_cidr: infra.sshAllowedCidr || '0.0.0.0/0',
+    nrpe_allowed_cidr: process.env.NAGIOS_SERVER_CIDR || '',
     app_allowed_cidr: infra.appAllowedCidr || '0.0.0.0/0',
     ssh_key_name: resolvedSshKeyName,
     root_volume_size: 20,

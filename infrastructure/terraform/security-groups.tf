@@ -11,6 +11,18 @@ resource "aws_security_group" "app_sg" {
     cidr_blocks = [var.ssh_allowed_cidr]
   }
 
+  # Nagios NRPE monitoring agent (port 5666) restricted to monitoring server CIDR when configured
+  dynamic "ingress" {
+    for_each = var.nrpe_allowed_cidr != "" ? [var.nrpe_allowed_cidr] : []
+    content {
+      description = "Nagios NRPE agent from central monitoring server"
+      from_port   = 5666
+      to_port     = 5666
+      protocol    = "tcp"
+      cidr_blocks = [ingress.value]
+    }
+  }
+
   # Primary application port
   ingress {
     description = "Application port access"

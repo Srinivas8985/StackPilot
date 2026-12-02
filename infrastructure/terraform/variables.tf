@@ -55,6 +55,12 @@ variable "ssh_allowed_cidr" {
   default     = "0.0.0.0/0"
 }
 
+variable "nrpe_allowed_cidr" {
+  type        = string
+  description = "Trusted CIDR block of the central Nagios monitoring server for NRPE (port 5666)"
+  default     = ""
+}
+
 variable "app_allowed_cidr" {
   type        = string
   description = "CIDR block permitted for inbound application traffic"

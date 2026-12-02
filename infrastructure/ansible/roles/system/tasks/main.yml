@@ -19,6 +19,88 @@
     state: present
   when: ansible_os_family == "Debian"
 
+- name: Install Nagios NRPE agent and monitoring plugins (Debian/Ubuntu)
+  ansible.builtin.apt:
+    name:
+      - nagios-nrpe-server
+      - monitoring-plugins
+    state: present
+  when: ansible_os_family == "Debian"
+
+- name: Ensure custom StackPilot Nagios plugin directory exists
+  ansible.builtin.file:
+    path: /usr/local/lib/nagios/plugins
+    state: directory
+    mode: '0755'
+
+- name: Install check_mem.sh NRPE plugin
+  ansible.builtin.copy:
+    dest: /usr/local/lib/nagios/plugins/check_mem.sh
+    mode: '0755'
+    content: |
+      #!/usr/bin/env bash
+      WARN=${1:-80}
+      CRIT=${2:-90}
+      TOTAL=$(free -m | awk '/^Mem:/{print $2}')
+      USED=$(free -m | awk '/^Mem:/{print $3}')
+      if [ -z "$TOTAL" ] || [ "$TOTAL" -eq 0 ]; then
+        echo "UNKNOWN - Unable to calculate total memory"
+        exit 3
+      fi
+      PCT=$(( USED * 100 / TOTAL ))
+      PERF="used=${USED}MB;${WARN};${CRIT};0;${TOTAL}"
+      if [ "$PCT" -ge "$CRIT" ]; then
+        echo "CRITICAL - Memory utilization at ${PCT}% (${USED}MB/${TOTAL}MB) | $PERF"
+        exit 2
+      elif [ "$PCT" -ge "$WARN" ]; then
+        echo "WARNING - Memory utilization at ${PCT}% (${USED}MB/${TOTAL}MB) | $PERF"
+        exit 1
+      else
+        echo "OK - Memory utilization at ${PCT}% (${USED}MB/${TOTAL}MB) | $PERF"
+        exit 0
+      fi
+
+- name: Install check_docker.sh NRPE plugin
+  ansible.builtin.copy:
+    dest: /usr/local/lib/nagios/plugins/check_docker.sh
+    mode: '0755'
+    content: |
+      #!/usr/bin/env bash
+      if ! command -v docker >/dev/null 2>&1; then
+        echo "CRITICAL - Docker CLI not installed"
+        exit 2
+      fi
+      if systemctl is-active --quiet docker; then
+        COUNT=$(docker ps -q 2>/dev/null | wc -l)
+        echo "OK - Docker daemon is active (${COUNT} running containers) | containers=${COUNT}"
+        exit 0
+      fi
+      echo "CRITICAL - Docker daemon is not active"
+      exit 2
+
+- name: Configure NRPE commands and allowed monitoring server (Debian/Ubuntu)
+  ansible.builtin.copy:
+    dest: /etc/nagios/nrpe.d/stackpilot.cfg
+    mode: '0644'
+    content: |
+      server_port=5666
+      allowed_hosts=127.0.0.1,::1{% if nagios_server_ip is defined and nagios_server_ip != '' %},{{ nagios_server_ip }}{% endif %}
+
+      dont_blame_nrpe=0
+      command[check_load]=/usr/lib/nagios/plugins/check_load -r -w 5.0,4.0,3.0 -c 10.0,8.0,6.0
+      command[check_disk]=/usr/lib/nagios/plugins/check_disk -w 20% -c 10% -p /
+      command[check_mem]=/usr/local/lib/nagios/plugins/check_mem.sh 80 90
+      command[check_docker]=/usr/local/lib/nagios/plugins/check_docker.sh
+  when: ansible_os_family == "Debian"
+
+- name: Ensure nagios-nrpe-server is enabled and restarted (Debian/Ubuntu)
+  ansible.builtin.service:
+    name: nagios-nrpe-server
+    state: restarted
+    enabled: true
+  when: ansible_os_family == "Debian"
+  failed_when: false
+
 - name: Install baseline system packages (RedHat/Amazon Linux)
   ansible.builtin.dnf:
     name: "{{ system_packages_amazon_linux }}"

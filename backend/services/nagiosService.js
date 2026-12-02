@@ -1,8 +1,8 @@
 /**
- * StackPilot Nagios Monitoring Service
- * 
+ * StackPilot Nagios Core 4 Monitoring Service
+ *
  * Manages dynamic host registration, configuration validation, reload operations,
- * and service status retrieval for dedicated EC2 instances running the Nagios NRPE agent.
+ * and service status retrieval for dedicated EC2 instances running Nagios NRPE.
  */
 
 const fs = require('fs');
@@ -10,11 +10,20 @@ const path = require('path');
 const { execFile } = require('child_process');
 const Infrastructure = require('../models/Infrastructure');
 
-// Configuration directories
-const NAGIOS_BASE_DIR = process.env.NAGIOS_CONFIG_DIR || path.resolve(__dirname, '../../infrastructure/nagios');
-const NAGIOS_HOSTS_DIR = process.env.NAGIOS_HOSTS_DIR || path.join(NAGIOS_BASE_DIR, 'conf.d', 'hosts');
-const NAGIOS_CFG_PATH = process.env.NAGIOS_CFG || path.join(NAGIOS_BASE_DIR, 'nagios.cfg');
-const NAGIOS_STATUS_FILE = process.env.NAGIOS_STATUS_FILE || '/usr/local/nagios/var/status.dat';
+// Centralized Ubuntu Nagios Core 4 configuration (env-overridable)
+const NAGIOS_CONFIG = {
+  configDir: process.env.NAGIOS_CONFIG_DIR || '/etc/nagios4/conf.d',
+  hostsDir: process.env.NAGIOS_HOSTS_DIR || process.env.NAGIOS_CONFIG_DIR || '/etc/nagios4/conf.d',
+  cfgPath: process.env.NAGIOS_CFG || '/etc/nagios4/nagios.cfg',
+  statusFile: process.env.NAGIOS_STATUS_FILE || '/var/lib/nagios4/status.dat',
+  logFile: process.env.NAGIOS_LOG_FILE || '/var/log/nagios4/nagios.log',
+  commandFile: process.env.NAGIOS_COMMAND_FILE || '/var/lib/nagios4/rw/nagios.cmd',
+  serviceName: process.env.NAGIOS_SERVICE || 'nagios4',
+  binary: process.env.NAGIOS_BIN || '/usr/sbin/nagios4',
+  pluginsDir: process.env.NAGIOS_PLUGINS_DIR || '/usr/lib/nagios/plugins'
+};
+
+const NAGIOS_HOSTS_DIR = NAGIOS_CONFIG.hostsDir;
 
 // In-memory concurrency locks to prevent overlapping configuration changes
 const activeRegistrations = new Set();
@@ -33,6 +42,15 @@ function ensureHostsDir() {
   if (!fs.existsSync(NAGIOS_HOSTS_DIR)) {
     fs.mkdirSync(NAGIOS_HOSTS_DIR, { recursive: true });
   }
+}
+
+/**
+ * Atomic file write using temp file + rename to prevent partial reads by Nagios.
+ */
+function writeFileAtomic(targetPath, content) {
+  const tmpPath = `${targetPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o644 });
+  fs.renameSync(tmpPath, targetPath);
 }
 
 /**
@@ -72,23 +90,113 @@ function validatePublicIp(ip) {
 }
 
 /**
- * Generate unique Nagios host identifier
+ * Generate deterministic, filename-safe Nagios host identifier
  */
 function getNagiosHostName(infraId) {
-  return `stackpilot-infra-${infraId}`;
+  const safeId = String(infraId).replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeId) {
+    throw new Error('Invalid infrastructure ID for Nagios host name.');
+  }
+  return `stackpilot-infra-${safeId}`;
 }
 
 /**
- * Generate Nagios configuration content for a dedicated EC2 host
+ * Ensure shared StackPilot templates & collision-free check commands exist in NAGIOS_HOSTS_DIR.
+ * Uses stackpilot_ command prefixes so definitions never collide with /etc/nagios4/objects/commands.cfg.
+ */
+function ensureTemplatesConfig() {
+  ensureHostsDir();
+  const templatesPath = path.join(NAGIOS_HOSTS_DIR, 'stackpilot-templates.cfg');
+  const pluginsDir = NAGIOS_CONFIG.pluginsDir;
+
+  const content = `# ==============================================================================
+# StackPilot Base Templates & Commands for Nagios Core 4
+# Managed by StackPilot NagiosService (collision-free stackpilot_* prefixes)
+# ==============================================================================
+
+define command {
+    command_name    stackpilot_host_alive
+    command_line    ${pluginsDir}/check_ping -H $HOSTADDRESS$ -w 3000.0,80% -c 5000.0,100% -p 1
+}
+
+define command {
+    command_name    stackpilot_check_ping
+    command_line    ${pluginsDir}/check_ping -H $HOSTADDRESS$ -w 3000.0,60% -c 5000.0,100% -p 5
+}
+
+define command {
+    command_name    stackpilot_check_ssh
+    command_line    ${pluginsDir}/check_ssh -p $ARG1$ $HOSTADDRESS$
+}
+
+define command {
+    command_name    stackpilot_check_http
+    command_line    ${pluginsDir}/check_http -H $HOSTADDRESS$ -p $ARG1$ -u $ARG2$ -t 10
+}
+
+define command {
+    command_name    stackpilot_check_nrpe
+    command_line    ${pluginsDir}/check_nrpe -H $HOSTADDRESS$ -c $ARG1$ -t 15
+}
+
+define host {
+    name                            stackpilot-host
+    notifications_enabled           1
+    event_handler_enabled           1
+    flap_detection_enabled          1
+    process_perf_data               1
+    retain_status_information       1
+    retain_nonstatus_information    1
+    check_command                   stackpilot_host_alive
+    max_check_attempts              3
+    check_interval                  2
+    retry_interval                  1
+    check_period                    24x7
+    notification_interval           30
+    notification_period             24x7
+    notification_options            d,u,r
+    register                        0
+}
+
+define service {
+    name                            stackpilot-service
+    active_checks_enabled           1
+    passive_checks_enabled          1
+    parallelize_check               1
+    obsess_over_service             1
+    check_freshness                 0
+    notifications_enabled           1
+    event_handler_enabled           1
+    flap_detection_enabled          1
+    process_perf_data               1
+    retain_status_information       1
+    retain_nonstatus_information    1
+    is_volatile                     0
+    check_period                    24x7
+    max_check_attempts              3
+    check_interval                  2
+    retry_interval                  1
+    notification_options            w,u,c,r
+    notification_interval           30
+    notification_period             24x7
+    register                        0
+}
+`;
+  writeFileAtomic(templatesPath, content);
+}
+
+/**
+ * Generate Nagios host and all 7 service check definitions for a dedicated EC2 instance
  */
 function generateHostConfig(infra, deployment) {
   const hostName = getNagiosHostName(infra._id);
-  const alias = `StackPilot Dedicated EC2 ${deployment?.name || infra._id}`;
-  const port = infra.applicationPort || 3000;
-  const publicIp = infra.publicIp;
+  const rawName = String(deployment?.name || infra._id).replace(/[^\w\s.-]/g, '');
+  const alias = `StackPilot Dedicated EC2 ${rawName}`;
+  const port = Number(infra.applicationPort || deployment?.port || deployment?.buildConfig?.exposedPort || 3000);
+  const publicIp = validatePublicIp(infra.publicIp);
 
   return `# ==============================================================================
-# StackPilot Dedicated Host Configuration
+# StackPilot Dedicated Host & Service Configuration
 # Generated by NagiosService at ${new Date().toISOString()}
 # Infrastructure ID: ${infra._id}
 # Deployment ID: ${deployment?._id || 'none'}
@@ -104,40 +212,105 @@ define host {
     _APP_PORT               ${port}
 }
 
-# Dedicated Application HTTP Health Check
+# 1. PING Connectivity Check
+define service {
+    use                     stackpilot-service
+    host_name               ${hostName}
+    service_description     PING
+    check_command           stackpilot_check_ping
+}
+
+# 2. SSH Port 22 Availability Check
+define service {
+    use                     stackpilot-service
+    host_name               ${hostName}
+    service_description     SSH
+    check_command           stackpilot_check_ssh!22
+}
+
+# 3. Root Disk Utilization (via NRPE)
+define service {
+    use                     stackpilot-service
+    host_name               ${hostName}
+    service_description     Disk Utilization
+    check_command           stackpilot_check_nrpe!check_disk
+}
+
+# 4. CPU Load (via NRPE)
+define service {
+    use                     stackpilot-service
+    host_name               ${hostName}
+    service_description     CPU Load
+    check_command           stackpilot_check_nrpe!check_load
+}
+
+# 5. Memory Utilization (via NRPE)
+define service {
+    use                     stackpilot-service
+    host_name               ${hostName}
+    service_description     Memory Utilization
+    check_command           stackpilot_check_nrpe!check_mem
+}
+
+# 6. Docker Daemon Status (via NRPE)
+define service {
+    use                     stackpilot-service
+    host_name               ${hostName}
+    service_description     Docker Daemon
+    check_command           stackpilot_check_nrpe!check_docker
+}
+
+# 7. Application HTTP Health Check (actual configured port)
 define service {
     use                     stackpilot-service
     host_name               ${hostName}
     service_description     Application HTTP Health
-    check_command           check_http!${port}!/
+    check_command           stackpilot_check_http!${port}!/
 }
 `;
 }
 
 /**
- * Validate Nagios configuration syntax
+ * Validate Nagios configuration syntax using nagios4 -v when installed,
+ * or local brace/syntax verification in non-Nagios test environments.
  */
 async function validateNagiosConfig() {
   ensureHostsDir();
 
-  // Try locating nagios binary
-  const candidates = ['nagios', 'nagios3', '/usr/local/nagios/bin/nagios', '/usr/sbin/nagios'];
-  for (const bin of candidates) {
-    try {
-      if (fs.existsSync(NAGIOS_CFG_PATH)) {
-        const result = await execProcess(bin, ['-v', NAGIOS_CFG_PATH]);
-        return { valid: true, binary: bin, output: result.stdout };
-      }
-    } catch (e) {
-      // If binary exists but threw validation error
-      if (e.stdout && e.stdout.includes('Error:')) {
-        throw new Error(`Nagios configuration validation failed: ${e.stdout}`);
+  const cfgExists = fs.existsSync(NAGIOS_CONFIG.cfgPath);
+  if (cfgExists) {
+    const candidates = [
+      NAGIOS_CONFIG.binary,
+      '/usr/sbin/nagios4',
+      'nagios4',
+      '/usr/sbin/nagios',
+      'nagios'
+    ].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+
+    for (const bin of candidates) {
+      const attempts = [
+        { cmd: bin, args: ['-v', NAGIOS_CONFIG.cfgPath] },
+        { cmd: 'sudo', args: ['-n', bin, '-v', NAGIOS_CONFIG.cfgPath] }
+      ];
+      for (const attempt of attempts) {
+        try {
+          const result = await execProcess(attempt.cmd, attempt.args);
+          console.log(`[NagiosService] Config validated via ${attempt.cmd} ${attempt.args.join(' ')}`);
+          return { valid: true, binary: bin, output: result.stdout };
+        } catch (e) {
+          const combined = `${e.stdout || ''}\n${e.stderr || ''}`;
+          if (combined.includes('Total Errors:') || combined.includes('Error:')) {
+            throw new Error(`Nagios configuration validation failed: ${combined.slice(-600)}`);
+          }
+        }
       }
     }
+
+    throw new Error(`Unable to execute nagios4 -v against ${NAGIOS_CONFIG.cfgPath}. Verify nagios4 binary and sudoers permissions.`);
   }
 
-  // Fallback: Perform local syntax integrity check on all files in hosts directory
-  const files = fs.readdirSync(NAGIOS_HOSTS_DIR).filter(f => f.endsWith('.cfg'));
+  // Fallback for test/dev environments where /etc/nagios4/nagios.cfg is not present
+  const files = fs.readdirSync(NAGIOS_HOSTS_DIR).filter(f => f.endsWith('.cfg') && f !== 'stackpilot-templates.cfg');
   for (const file of files) {
     const content = fs.readFileSync(path.join(NAGIOS_HOSTS_DIR, file), 'utf8');
     const opens = (content.match(/\{/g) || []).length;
@@ -154,71 +327,106 @@ async function validateNagiosConfig() {
 }
 
 /**
- * Reload Nagios service
+ * Reload Nagios Core 4 service safely. Fails explicitly when Nagios is installed
+ * and reload fails instead of silently reporting success.
  */
 async function reloadNagios() {
+  if (!fs.existsSync(NAGIOS_CONFIG.cfgPath)) {
+    return { reloaded: false, skipped: true, output: 'Nagios reload skipped (nagios.cfg not present in environment).' };
+  }
+
+  const svc = NAGIOS_CONFIG.serviceName;
   const reloadCommands = [
-    { cmd: 'systemctl', args: ['reload', 'nagios'] },
-    { cmd: 'systemctl', args: ['reload', 'nagios3'] },
-    { cmd: 'service', args: ['nagios', 'reload'] }
+    { cmd: 'systemctl', args: ['reload', svc] },
+    { cmd: 'sudo', args: ['-n', 'systemctl', 'reload', svc] },
+    { cmd: 'service', args: [svc, 'reload'] },
+    { cmd: 'sudo', args: ['-n', 'service', svc, 'reload'] }
   ];
 
+  const errors = [];
   for (const { cmd, args } of reloadCommands) {
     try {
       const res = await execProcess(cmd, args);
+      console.log(`[NagiosService] Reloaded ${svc} via ${cmd} ${args.join(' ')}`);
       return { reloaded: true, output: res.stdout };
-    } catch {
-      // Continue to next reload candidate
+    } catch (e) {
+      errors.push(`${cmd} ${args.join(' ')}: ${(e.stderr || e.error?.message || 'failed').trim()}`);
     }
   }
 
-  return { reloaded: false, output: 'Nagios reload skipped (system service not present in environment).' };
+  throw new Error(`Failed to reload ${svc} service. Attempts: ${errors.join(' | ')}`);
 }
 
 /**
- * Parse Nagios status.dat file if available
+ * Schedule an immediate Nagios check cycle via external command pipe if writable.
+ */
+function triggerImmediateCheck(hostName) {
+  try {
+    if (fs.existsSync(NAGIOS_CONFIG.commandFile)) {
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const cmdLine = `[${nowEpoch}] SCHEDULE_FORCED_HOST_SVC_CHECKS;${hostName};${nowEpoch}\n`;
+      fs.appendFileSync(NAGIOS_CONFIG.commandFile, cmdLine, 'utf8');
+      return true;
+    }
+  } catch (err) {
+    console.warn(`[NagiosService] Could not write to command pipe ${NAGIOS_CONFIG.commandFile}: ${err.message}`);
+  }
+  return false;
+}
+
+/**
+ * Parse Nagios status.dat file robustly regardless of whitespace or field order.
+ * Correctly maps unexecuted checks (has_been_checked=0) to PENDING rather than OK.
  */
 function parseNagiosStatusFile(hostName) {
-  if (!fs.existsSync(NAGIOS_STATUS_FILE)) {
+  if (!fs.existsSync(NAGIOS_CONFIG.statusFile)) {
     return null;
   }
 
   try {
-    const raw = fs.readFileSync(NAGIOS_STATUS_FILE, 'utf8');
-    const blocks = raw.split(/\n\s*(?:hoststatus|servicestatus)\s*\{/);
-    
+    const raw = fs.readFileSync(NAGIOS_CONFIG.statusFile, 'utf8');
+    const blockRegex = /(hoststatus|servicestatus)\s*\{([\s\S]*?)\}/g;
+
     let hostStatus = null;
     const services = [];
+    let match;
 
-    for (const block of blocks) {
-      if (!block.includes(`host_name=${hostName}`)) continue;
-
-      const lines = block.split('\n');
+    while ((match = blockRegex.exec(raw)) !== null) {
+      const blockType = match[1];
+      const body = match[2];
       const data = {};
-      for (const line of lines) {
-        const match = line.trim().match(/^([a-zA-Z0-9_]+)=(.*)$/);
-        if (match) {
-          data[match[1]] = match[2];
-        }
+
+      for (const line of body.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = trimmed.slice(0, eqIdx).trim();
+        const val = trimmed.slice(eqIdx + 1).trim();
+        data[key] = val;
       }
 
-      if (data.current_state !== undefined && !data.service_description) {
-        // Host status block
-        const stateCode = parseInt(data.current_state, 10);
+      if (data.host_name !== hostName) continue;
+
+      const hasChecked = data.has_been_checked === undefined ? true : data.has_been_checked !== '0';
+      const lastCheckEpoch = parseInt(data.last_check || '0', 10);
+      const lastCheck = hasChecked && lastCheckEpoch > 0 ? new Date(lastCheckEpoch * 1000) : null;
+
+      if (blockType === 'hoststatus') {
+        const stateCode = parseInt(data.current_state || '0', 10);
         hostStatus = {
-          state: stateCode === 0 ? 'UP' : stateCode === 1 ? 'DOWN' : 'UNREACHABLE',
-          output: data.plugin_output || 'Host check completed',
-          lastCheck: data.last_check ? new Date(parseInt(data.last_check, 10) * 1000) : new Date()
+          state: !hasChecked ? 'PENDING' : stateCode === 0 ? 'UP' : stateCode === 1 ? 'DOWN' : 'UNREACHABLE',
+          output: data.plugin_output || (hasChecked ? 'Host check completed' : 'Awaiting initial host check'),
+          lastCheck
         };
-      } else if (data.service_description) {
-        // Service status block
-        const stateCode = parseInt(data.current_state, 10);
+      } else if (blockType === 'servicestatus' && data.service_description) {
+        const stateCode = parseInt(data.current_state || '0', 10);
         const statusMap = { 0: 'OK', 1: 'WARNING', 2: 'CRITICAL', 3: 'UNKNOWN' };
         services.push({
           name: data.service_description,
-          status: statusMap[stateCode] || 'UNKNOWN',
-          output: data.plugin_output || 'No output recorded',
-          lastCheck: data.last_check ? new Date(parseInt(data.last_check, 10) * 1000) : new Date(),
+          status: !hasChecked ? 'PENDING' : (statusMap[stateCode] || 'UNKNOWN'),
+          output: data.plugin_output || (hasChecked ? 'No output recorded' : 'Awaiting initial Nagios check'),
+          lastCheck,
           perfData: data.performance_data || null
         });
       }
@@ -226,7 +434,7 @@ function parseNagiosStatusFile(hostName) {
 
     return { hostStatus, services };
   } catch (err) {
-    console.warn(`[NagiosService] Error parsing ${NAGIOS_STATUS_FILE}:`, err.message);
+    console.warn(`[NagiosService] Error parsing ${NAGIOS_CONFIG.statusFile}:`, err.message);
     return null;
   }
 }
@@ -326,22 +534,29 @@ async function registerHost(infraId, userId) {
   activeRegistrations.add(infraId.toString());
 
   return runWithLock(async () => {
+    const hostName = getNagiosHostName(infra._id);
+    const hostConfigFile = path.join(NAGIOS_HOSTS_DIR, `${hostName}.cfg`);
+    const hadPreviousConfig = fs.existsSync(hostConfigFile);
+    const previousConfigContent = hadPreviousConfig ? fs.readFileSync(hostConfigFile, 'utf8') : null;
+
     try {
-      ensureHostsDir();
-      const hostName = getNagiosHostName(infra._id);
-      const hostConfigFile = path.join(NAGIOS_HOSTS_DIR, `${hostName}.cfg`);
+      ensureTemplatesConfig();
 
-      // Generate and write host configuration
+      // Generate and atomically write host + 7 service definitions
       const configContent = generateHostConfig(infra, infra.deployment);
-      fs.writeFileSync(hostConfigFile, configContent, 'utf8');
+      writeFileAtomic(hostConfigFile, configContent);
+      console.log(`[NagiosService] Wrote Nagios config for ${hostName} to ${hostConfigFile}`);
 
-      // Validate configuration syntax
+      // Validate full Nagios configuration (restores previous config on error)
       await validateNagiosConfig();
 
-      // Trigger reload if service daemon is running
+      // Reload Nagios Core 4 daemon
       await reloadNagios();
 
-      // Generate baseline services
+      // Schedule an immediate first check cycle if command pipe is accessible
+      triggerImmediateCheck(hostName);
+
+      // Generate pending baseline services until Nagios completes first check cycle
       const baselineServices = generateBaselineServices(infra, false);
 
       // Update Infrastructure document
@@ -370,6 +585,17 @@ async function registerHost(infraId, userId) {
       };
 
     } catch (err) {
+      // Rollback configuration change so Nagios daemon is never left with broken config
+      try {
+        if (hadPreviousConfig && previousConfigContent !== null) {
+          writeFileAtomic(hostConfigFile, previousConfigContent);
+        } else if (fs.existsSync(hostConfigFile)) {
+          fs.unlinkSync(hostConfigFile);
+        }
+      } catch (rollbackErr) {
+        console.error(`[NagiosService] Rollback failed for ${hostConfigFile}:`, rollbackErr.message);
+      }
+
       console.error(`[NagiosService] Registration failed for ${infraId}:`, err);
       if (infra) {
         infra.monitoringStatus = 'unavailable';
@@ -400,20 +626,23 @@ async function deregisterHost(infraId, userId = null) {
   }
 
   return runWithLock(async () => {
+    const hostName = infra.nagiosHostName || getNagiosHostName(infraId);
+    const hostConfigFile = path.join(NAGIOS_HOSTS_DIR, `${hostName}.cfg`);
+    const hadConfig = fs.existsSync(hostConfigFile);
+    const previousContent = hadConfig ? fs.readFileSync(hostConfigFile, 'utf8') : null;
+
     try {
-      const hostName = infra.nagiosHostName || getNagiosHostName(infraId);
-      const hostConfigFile = path.join(NAGIOS_HOSTS_DIR, `${hostName}.cfg`);
-
       // Remove configuration file if present
-      if (fs.existsSync(hostConfigFile)) {
+      if (hadConfig) {
         fs.unlinkSync(hostConfigFile);
+        console.log(`[NagiosService] Removed Nagios config ${hostConfigFile}`);
+
+        // Validate remaining Nagios configuration and reload daemon
+        await validateNagiosConfig();
+        await reloadNagios();
+      } else {
+        console.log(`[NagiosService] Config ${hostConfigFile} already absent; clearing DB state.`);
       }
-
-      // Validate remaining Nagios configuration
-      await validateNagiosConfig();
-
-      // Reload Nagios daemon
-      await reloadNagios();
 
       // Reset monitoring state in database
       infra.monitoringStatus = 'pending';
@@ -439,6 +668,13 @@ async function deregisterHost(infraId, userId = null) {
       };
 
     } catch (err) {
+      // Restore config if validation/reload failed during deregistration
+      try {
+        if (hadConfig && previousContent !== null) {
+          writeFileAtomic(hostConfigFile, previousContent);
+        }
+      } catch (_) {}
+
       console.error(`[NagiosService] Deregistration error for ${infraId}:`, err);
       if (infra) {
         infra.monitoringError = `Deregistration error: ${err.message}`;
@@ -466,7 +702,7 @@ async function getMonitoringStatus(infraId, userId) {
 
   const hostName = infra.nagiosHostName || getNagiosHostName(infraId);
   const hostConfigFile = path.join(NAGIOS_HOSTS_DIR, `${hostName}.cfg`);
-  const isRegistered = fs.existsSync(hostConfigFile) || infra.monitoringStatus === 'registered';
+  const isRegistered = fs.existsSync(hostConfigFile) || ['registered', 'healthy', 'warning', 'critical'].includes(infra.monitoringStatus);
 
   if (!isRegistered) {
     return {
@@ -483,14 +719,29 @@ async function getMonitoringStatus(infraId, userId) {
   const liveData = parseNagiosStatusFile(hostName);
 
   if (liveData && liveData.services.length > 0) {
-    // Determine overall health based on service states
+    // Determine overall health based on real service states (never mark healthy while checks are PENDING)
     const hasCritical = liveData.services.some(s => s.status === 'CRITICAL');
     const hasWarning = liveData.services.some(s => s.status === 'WARNING');
-    const overallStatus = hasCritical ? 'critical' : hasWarning ? 'warning' : 'healthy';
+    const hasPending = liveData.services.some(s => s.status === 'PENDING');
+    const overallStatus = hasCritical
+      ? 'critical'
+      : hasWarning
+      ? 'warning'
+      : hasPending
+      ? 'registered'
+      : 'healthy';
+
+    if (hasPending) {
+      triggerImmediateCheck(hostName);
+    }
+
+    const latestSvcCheck = liveData.services
+      .map(s => (s.lastCheck ? new Date(s.lastCheck).getTime() : 0))
+      .reduce((a, b) => Math.max(a, b), 0);
 
     infra.monitoringStatus = overallStatus;
     infra.monitoringServices = liveData.services;
-    infra.lastMonitoringCheck = new Date();
+    infra.lastMonitoringCheck = latestSvcCheck > 0 ? new Date(latestSvcCheck) : (liveData.hostStatus?.lastCheck || infra.lastMonitoringCheck);
     if (typeof infra.save === 'function') {
       await infra.save();
     }
@@ -499,8 +750,8 @@ async function getMonitoringStatus(infraId, userId) {
       hostName,
       status: overallStatus,
       registered: true,
-      hostState: liveData.hostStatus?.state || 'UP',
-      hostOutput: liveData.hostStatus?.output || 'Host is operational',
+      hostState: liveData.hostStatus?.state || 'PENDING',
+      hostOutput: liveData.hostStatus?.output || 'Host registered in Nagios',
       lastCheck: infra.lastMonitoringCheck,
       registeredAt: infra.monitoringRegisteredAt,
       services: liveData.services,
@@ -508,7 +759,9 @@ async function getMonitoringStatus(infraId, userId) {
     };
   }
 
-  // If no live status.dat or daemon is pending initial check cycle
+  // If no live status.dat or daemon is pending initial check cycle, request immediate check
+  triggerImmediateCheck(hostName);
+
   const currentServices = (infra.monitoringServices && infra.monitoringServices.length > 0)
     ? infra.monitoringServices
     : generateBaselineServices(infra, false);
@@ -517,9 +770,9 @@ async function getMonitoringStatus(infraId, userId) {
     hostName,
     status: infra.monitoringStatus === 'pending' ? 'registered' : (infra.monitoringStatus || 'registered'),
     registered: true,
-    hostState: 'UP',
-    hostOutput: 'Host registered in Nagios; polling active',
-    lastCheck: infra.lastMonitoringCheck || new Date(),
+    hostState: 'PENDING',
+    hostOutput: 'Host registered in Nagios; awaiting initial check cycle',
+    lastCheck: infra.lastMonitoringCheck || null,
     registeredAt: infra.monitoringRegisteredAt,
     services: currentServices,
     isLive: false,
@@ -540,11 +793,14 @@ async function getMonitoringServices(infraId, userId) {
 }
 
 module.exports = {
+  NAGIOS_CONFIG,
   getNagiosHostName,
   generateHostConfig,
+  ensureTemplatesConfig,
   validatePublicIp,
   validateNagiosConfig,
   reloadNagios,
+  triggerImmediateCheck,
   registerHost,
   deregisterHost,
   getMonitoringStatus,

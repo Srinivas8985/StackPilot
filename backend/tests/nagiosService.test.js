@@ -1,7 +1,17 @@
 const assert = require('assert');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const mongoose = require('mongoose');
+
+// Isolate test config directory from /etc/nagios4/conf.d on local/CI runs
+const TEST_NAGIOS_DIR = path.join(os.tmpdir(), `stackpilot-nagios-test-${process.pid}`);
+process.env.NAGIOS_CONFIG_DIR = TEST_NAGIOS_DIR;
+process.env.NAGIOS_HOSTS_DIR = TEST_NAGIOS_DIR;
+process.env.NAGIOS_CFG = path.join(TEST_NAGIOS_DIR, 'nonexistent-nagios.cfg');
+process.env.NAGIOS_STATUS_FILE = path.join(TEST_NAGIOS_DIR, 'status.dat');
+process.env.NAGIOS_COMMAND_FILE = path.join(TEST_NAGIOS_DIR, 'nagios.cmd');
+
 const Infrastructure = require('../models/Infrastructure');
 const nagiosService = require('../services/nagiosService');
 
@@ -239,7 +249,14 @@ async function runTests() {
       const fileContent = fs.readFileSync(generatedFile, 'utf8');
       assert(fileContent.includes(`host_name               ${res.hostName}`), 'Config missing host_name');
       assert(fileContent.includes('address                 54.210.12.34'), 'Config missing address');
-      assert(fileContent.includes('check_http!3000!/'), 'Config missing HTTP check on port 3000');
+      assert(fileContent.includes('stackpilot_check_ping'), 'Config missing PING check');
+      assert(fileContent.includes('stackpilot_check_ssh!22'), 'Config missing SSH check');
+      assert(fileContent.includes('stackpilot_check_nrpe!check_disk'), 'Config missing Disk check');
+      assert(fileContent.includes('stackpilot_check_nrpe!check_load'), 'Config missing CPU Load check');
+      assert(fileContent.includes('stackpilot_check_nrpe!check_mem'), 'Config missing Memory check');
+      assert(fileContent.includes('stackpilot_check_nrpe!check_docker'), 'Config missing Docker check');
+      assert(fileContent.includes('stackpilot_check_http!3000!/'), 'Config missing HTTP check on port 3000');
+      assert(fs.existsSync(path.join(nagiosService.NAGIOS_HOSTS_DIR, 'stackpilot-templates.cfg')), 'Templates file missing');
 
       // Verify DB state
       assert.strictEqual(savedState.monitoringStatus, 'registered');
@@ -382,6 +399,69 @@ async function runTests() {
       nagiosService.getMonitoringServices = origGetServices;
       nagiosService.deregisterHost = origDeregister;
     }
+  });
+
+  // ── TEST 12: status.dat Parser (PENDING vs OK/WARNING/CRITICAL) ─
+  await asyncTest('parseNagiosStatusFile maps has_been_checked=0 to PENDING and real states accurately', async () => {
+    const testHost = `stackpilot-infra-${mockInfraId}`;
+    const statusDat = `
+hoststatus {
+\thost_name=${testHost}
+\thas_been_checked=1
+\tcurrent_state=0
+\tlast_check=1700000100
+\tplugin_output=PING OK - Packet loss = 0%, RTA = 0.85 ms
+}
+
+servicestatus {
+\thost_name=${testHost}
+\tservice_description=PING
+\thas_been_checked=1
+\tcurrent_state=0
+\tlast_check=1700000100
+\tplugin_output=PING OK - Packet loss = 0%
+\tperformance_data=rta=0.85ms
+}
+
+servicestatus {
+\thost_name=${testHost}
+\tservice_description=Disk Utilization
+\thas_been_checked=0
+\tcurrent_state=0
+\tlast_check=0
+\tplugin_output=
+}
+
+servicestatus {
+\thost_name=${testHost}
+\tservice_description=Memory Utilization
+\thas_been_checked=1
+\tcurrent_state=1
+\tlast_check=1700000100
+\tplugin_output=WARNING - Memory at 85%
+}
+`;
+    fs.mkdirSync(TEST_NAGIOS_DIR, { recursive: true });
+    fs.writeFileSync(process.env.NAGIOS_STATUS_FILE, statusDat, 'utf8');
+
+    const parsed = nagiosService.parseNagiosStatusFile(testHost);
+    assert(parsed, 'Expected parsed status.dat result');
+    assert.strictEqual(parsed.hostStatus.state, 'UP');
+    assert.strictEqual(parsed.services.length, 3);
+    assert.strictEqual(parsed.services[0].status, 'OK');
+    assert.strictEqual(parsed.services[1].status, 'PENDING');
+    assert.strictEqual(parsed.services[1].lastCheck, null);
+    assert.strictEqual(parsed.services[2].status, 'WARNING');
+
+    // Verify dynamic application port in generateHostConfig
+    const cfg8080 = nagiosService.generateHostConfig(
+      { _id: mockInfraId, publicIp: '54.210.12.34', applicationPort: 8080 },
+      { _id: mockDeploymentId, name: 'java-app' }
+    );
+    assert(cfg8080.includes('stackpilot_check_http!8080!/'), 'Expected port 8080 in HTTP check');
+
+    // Cleanup temp test dir
+    fs.rmSync(TEST_NAGIOS_DIR, { recursive: true, force: true });
   });
 
   console.log('\n====================================================');

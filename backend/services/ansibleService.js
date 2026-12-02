@@ -326,7 +326,8 @@ async function configureDedicatedInfrastructure(infraId, userId = null) {
       '--extra-vars', JSON.stringify({
         deployment_id: deployment._id.toString(),
         infrastructure_id: infra._id.toString(),
-        ansible_user: sshUser
+        ansible_user: sshUser,
+        nagios_server_ip: process.env.NAGIOS_SERVER_IP || ''
       })
     ];
 
