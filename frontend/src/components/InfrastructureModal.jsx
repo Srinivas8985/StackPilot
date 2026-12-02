@@ -22,17 +22,19 @@ const TERRAFORM_STATUS_MAP = {
 const ANSIBLE_STATUS_MAP = {
   pending: { label: 'Pending Configuration', color: 'text-slate-400', bg: 'bg-slate-800/40', border: 'border-slate-700' },
   configuring: { label: 'Configuring (Ansible)', color: 'text-cyan-400', bg: 'bg-cyan-500/10', border: 'border-cyan-500/30', pulse: true },
-  configured: { label: 'Configured & Docker Ready', color: 'text-mint-400', bg: 'bg-mint-500/10', border: 'border-mint-500/30' },
+  configured: { label: 'Configured', color: 'text-mint-400', bg: 'bg-mint-500/10', border: 'border-mint-500/30' },
   failed: { label: 'Configuration Failed', color: 'text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' },
 };
 
 const JENKINS_STATUS_MAP = {
   idle: { label: 'Ready to Deploy', color: 'text-slate-400', bg: 'bg-slate-800/40', border: 'border-slate-700' },
-  building: { label: 'Building Image', color: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30', pulse: true },
+  queued: { label: 'Queued', color: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30', pulse: true },
+  building: { label: 'Building', color: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30', pulse: true },
   transferring: { label: 'Streaming Image via SSH', color: 'text-cyan-400', bg: 'bg-cyan-500/10', border: 'border-cyan-500/30', pulse: true },
   deploying: { label: 'Deploying Container', color: 'text-cyan-400', bg: 'bg-cyan-500/10', border: 'border-cyan-500/30', pulse: true },
-  running: { label: 'Container Running on EC2', color: 'text-mint-400', bg: 'bg-mint-500/10', border: 'border-mint-500/30' },
-  failed: { label: 'Remote Deploy Failed', color: 'text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' },
+  running: { label: 'Success', color: 'text-mint-400', bg: 'bg-mint-500/10', border: 'border-mint-500/30' },
+  success: { label: 'Success', color: 'text-mint-400', bg: 'bg-mint-500/10', border: 'border-mint-500/30' },
+  failed: { label: 'Failed', color: 'text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' },
 };
 
 const NAGIOS_STATUS_MAP = {
@@ -77,18 +79,18 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
   const fetchInfra = async () => {
     if (!deployment?._id) return;
     try {
-      const res = await api.get(`/infrastructure/by-deployment/${deployment._id}`);
-      setInfra(res.data);
-      // Auto-focus Ansible tab if terraform is already done
-      if (res.data?.status === 'PROVISIONED' && res.data?.configurationStatus !== 'configured') {
-        setActiveTab('ansible');
-      } else if (res.data?.monitoringStatus === 'registered' || res.data?.monitoringStatus === 'healthy') {
-        fetchMonitoringStatus(res.data._id);
+      const [infraRes, depRes] = await Promise.all([
+        api.get(`/infrastructure/by-deployment/${deployment._id}`),
+        api.get(`/deployments/${deployment._id}`).catch(() => null)
+      ]);
+      const latestInfra = infraRes.data;
+      setInfra(latestInfra);
+      if (depRes?.data) {
+        setCurrentDep(depRes.data);
       }
-      try {
-        const depRes = await api.get(`/deployments/${deployment._id}`);
-        if (depRes.data) setCurrentDep(depRes.data);
-      } catch (_) {}
+      if (latestInfra?.monitoringStatus === 'registered' || latestInfra?.monitoringStatus === 'healthy') {
+        fetchMonitoringStatus(latestInfra._id);
+      }
     } catch (err) {
       console.error('Failed to fetch infrastructure:', err);
     } finally {
@@ -101,20 +103,35 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
       setLoading(true);
       fetchInfra();
     }
-  }, [isOpen, deployment]);
+  }, [isOpen, deployment?._id]);
 
-  // Polling for live status while provisioning, configuring, or destroying
+  // Polling for live status across the full Terraform -> Ansible -> Jenkins workflow
   useEffect(() => {
     if (!isOpen || !infra) return;
-    const isBusy =
+    const isInfraBusy =
       ['PENDING', 'INITIALIZING', 'PLANNING', 'PROVISIONING', 'DESTROYING'].includes(infra.status) ||
       infra.configurationStatus === 'configuring';
 
-    if (!isBusy) return;
+    const isJenkinsBusy =
+      ['queued', 'building', 'deploying'].includes(currentDep?.status) ||
+      ['building', 'transferring', 'deploying'].includes(currentDep?.remoteDeploymentStatus) ||
+      ['queued', 'building'].includes(currentDep?.jenkinsBuildStatus);
+
+    if (!isInfraBusy && !isJenkinsBusy) {
+      if (onUpdated) onUpdated();
+      return;
+    }
 
     const interval = setInterval(fetchInfra, 3000);
     return () => clearInterval(interval);
-  }, [isOpen, infra?.status, infra?.configurationStatus]);
+  }, [
+    isOpen,
+    infra?.status,
+    infra?.configurationStatus,
+    currentDep?.status,
+    currentDep?.remoteDeploymentStatus,
+    currentDep?.jenkinsBuildStatus
+  ]);
 
   // Scroll logs to bottom when active tab logs update
   useEffect(() => {
@@ -239,10 +256,23 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
   const tfStatusConfig = TERRAFORM_STATUS_MAP[infra?.status] || TERRAFORM_STATUS_MAP.PENDING;
   const ansibleStatusConfig = ANSIBLE_STATUS_MAP[infra?.configurationStatus] || ANSIBLE_STATUS_MAP.pending;
   const currentRemoteStatus = currentDep?.remoteDeploymentStatus || 'idle';
-  const jenkinsStatusConfig = JENKINS_STATUS_MAP[currentRemoteStatus] || JENKINS_STATUS_MAP.idle;
   const nagiosStatusConfig = NAGIOS_STATUS_MAP[infra?.monitoringStatus || 'pending'] || NAGIOS_STATUS_MAP.pending;
 
-  const isFullyReady = infra?.status === 'PROVISIONED' && infra?.configurationStatus === 'configured';
+  const isFullyReady =
+    infra?.status === 'PROVISIONED' &&
+    infra?.configurationStatus === 'configured' &&
+    Boolean(infra?.ansibleHandoff?.readyForJenkins ?? true);
+  const effectiveJenkinsStatus =
+    currentRemoteStatus !== 'idle'
+      ? currentRemoteStatus
+      : currentDep?.jenkinsBuildStatus === 'success'
+      ? 'running'
+      : currentDep?.jenkinsBuildStatus === 'failed'
+      ? 'failed'
+      : currentDep?.jenkinsBuildStatus === 'building' || currentDep?.jenkinsBuildStatus === 'queued'
+      ? currentDep.jenkinsBuildStatus
+      : 'idle';
+  const jenkinsStatusConfig = JENKINS_STATUS_MAP[effectiveJenkinsStatus] || JENKINS_STATUS_MAP.idle;
   const sshUser = infra?.amiOs === 'ubuntu' ? 'ubuntu' : 'ec2-user';
   const sshCmd = infra?.publicIp
     ? `ssh -i ${infra.sshKeyName ? `~/.ssh/${infra.sshKeyName}.pem` : '<your-key.pem>'} ${sshUser}@${infra.publicIp}`
@@ -798,11 +828,11 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
         {/* Footer */}
         <div className="p-4 border-t border-royal-800 bg-royal-900/60 flex items-center justify-between">
           <div className="text-xs text-slate-400 flex items-center gap-2">
-            <span>Ansible: <code className="text-slate-300">{infra?.ansibleVersion || 'ready'}</code></span>
+            <span>Ansible: <code className={infra?.configurationStatus === 'configured' ? 'text-mint-400' : 'text-slate-300'}>{infra?.configurationStatus === 'configured' ? 'Configured' : (infra?.ansibleVersion || 'ready')}</code></span>
             <span>•</span>
             <span>Nagios: <code className={infra?.monitoringStatus === 'healthy' ? 'text-mint-400' : infra?.monitoringStatus === 'registered' ? 'text-cyan-400' : 'text-slate-300'}>{infra?.monitoringStatus || 'pending'}</code></span>
             <span>•</span>
-            <span>Ready for Jenkins: <strong className={isFullyReady ? 'text-mint-400' : 'text-slate-500'}>{isFullyReady ? 'YES' : 'PENDING'}</strong></span>
+            <span>Ready for Jenkins: <strong className={isFullyReady ? 'text-mint-400' : 'text-slate-500'}>{isFullyReady ? 'READY' : 'PENDING'}</strong></span>
           </div>
           <button
             onClick={onClose}

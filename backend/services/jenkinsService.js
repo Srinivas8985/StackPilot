@@ -342,6 +342,121 @@ async function getRecentBuilds(limit = 10) {
   }
 }
 
+/**
+ * Synchronize a deployment's persisted Jenkins/remote status with the live Jenkins API
+ * when the deployment is currently queued or building.
+ * Never fakes success: only transitions to running/success or failed when Jenkins
+ * explicitly reports a completed build result.
+ *
+ * @param {Object} deployment - Mongoose Deployment document
+ * @returns {Promise<Object>} Updated (or unchanged) deployment document
+ */
+async function syncDeploymentBuildStatus(deployment) {
+  if (!deployment) return deployment;
+
+  const isJenkinsInProgress =
+    ['queued', 'building'].includes(deployment.jenkinsBuildStatus) ||
+    ['building', 'transferring', 'deploying'].includes(deployment.remoteDeploymentStatus);
+
+  if (!isJenkinsInProgress) return deployment;
+
+  try {
+    let buildNumber = deployment.jenkinsBuildNumber;
+
+    // 1. If we only have a queue URL, ask Jenkins queue API for the executable build number
+    if (!buildNumber && deployment.jenkinsBuildUrl && deployment.jenkinsBuildUrl.includes('/queue/item/')) {
+      const queuePathMatch = deployment.jenkinsBuildUrl.match(/(\/queue\/item\/\d+\/?)/);
+      if (queuePathMatch) {
+        const qPath = queuePathMatch[1].endsWith('/') ? queuePathMatch[1] : `${queuePathMatch[1]}/`;
+        const qRes = await jenkinsRequest('GET', `${qPath}api/json`);
+        if (qRes.status === 200) {
+          const qData = JSON.parse(qRes.body);
+          if (qData.cancelled) {
+            deployment.jenkinsBuildStatus = 'failed';
+            deployment.status = 'failed';
+            if (deployment.deploymentMode === 'dedicated') {
+              deployment.remoteDeploymentStatus = 'failed';
+            }
+            await deployment.save();
+            return deployment;
+          }
+          if (qData.executable && qData.executable.number) {
+            buildNumber = qData.executable.number;
+            deployment.jenkinsBuildNumber = buildNumber;
+            deployment.jenkinsBuildUrl = qData.executable.url || `${JENKINS_URL}/job/${JOB_NAME}/${buildNumber}/`;
+            deployment.jenkinsBuildStatus = 'building';
+            await deployment.save();
+          }
+        }
+      }
+    }
+
+    // 2. Fallback: if still no buildNumber, inspect recent builds matching DEPLOYMENT_ID parameter
+    if (!buildNumber) {
+      const recent = await getRecentBuilds(10);
+      const depIdStr = deployment._id.toString();
+      const matched = recent.find((b) =>
+        Array.isArray(b.actions) &&
+        b.actions.some((a) =>
+          Array.isArray(a.parameters) &&
+          a.parameters.some((p) => p.name === 'DEPLOYMENT_ID' && String(p.value) === depIdStr)
+        )
+      );
+      if (matched) {
+        buildNumber = matched.number;
+        deployment.jenkinsBuildNumber = buildNumber;
+        deployment.jenkinsBuildUrl = `${JENKINS_URL}/job/${JOB_NAME}/${buildNumber}/`;
+        await deployment.save();
+      }
+    }
+
+    if (!buildNumber) return deployment;
+
+    // 3. Fetch actual build status from Jenkins
+    const buildInfo = await getBuild(buildNumber);
+    if (!buildInfo) return deployment;
+
+    if (buildInfo.building) {
+      if (deployment.jenkinsBuildStatus !== 'building') {
+        deployment.jenkinsBuildStatus = 'building';
+        deployment.status = 'building';
+        if (deployment.deploymentMode === 'dedicated') {
+          deployment.remoteDeploymentStatus = 'building';
+        }
+        await deployment.save();
+      }
+      return deployment;
+    }
+
+    // Build has finished in Jenkins
+    if (buildInfo.result === 'SUCCESS') {
+      deployment.jenkinsBuildStatus = 'success';
+      deployment.status = 'running';
+      if (deployment.deploymentMode === 'dedicated') {
+        deployment.remoteDeploymentStatus = 'running';
+        deployment.remoteDeployedAt = deployment.remoteDeployedAt || new Date();
+        if (deployment.targetHost) {
+          const activePort = deployment.port || deployment.buildConfig?.exposedPort || 3000;
+          deployment.deploymentUrl = `http://${deployment.targetHost}:${activePort}`;
+        }
+      }
+      await deployment.save();
+    } else if (['FAILURE', 'ABORTED', 'UNSTABLE'].includes(buildInfo.result)) {
+      deployment.jenkinsBuildStatus = 'failed';
+      deployment.status = 'failed';
+      if (deployment.deploymentMode === 'dedicated') {
+        deployment.remoteDeploymentStatus = 'failed';
+      }
+      await deployment.save();
+    }
+  } catch (err) {
+    // Non-fatal: keep existing DB state if Jenkins is temporarily unreachable
+    console.warn(`[Jenkins] Status sync skipped for ${deployment._id}: ${err.message}`);
+  }
+
+  return deployment;
+}
+
 module.exports = {
   triggerBuild,
   triggerDedicatedDeployment,
@@ -350,5 +465,6 @@ module.exports = {
   getBuildConsole,
   isJenkinsAvailable,
   getRecentBuilds,
+  syncDeploymentBuildStatus,
   getJenkinsUrl: () => JENKINS_URL
 };

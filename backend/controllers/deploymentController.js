@@ -453,6 +453,7 @@ exports.getDeployment = async (req, res) => {
     if (deployment.user.toString() !== req.user.id) {
       return res.status(403).json({ msg: 'Not authorized' });
     }
+    await jenkinsService.syncDeploymentBuildStatus(deployment);
     res.json(deployment);
   } catch (err) {
     console.error(err.message);
