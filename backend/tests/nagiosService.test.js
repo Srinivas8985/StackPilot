@@ -189,8 +189,8 @@ async function runTests() {
     }
   });
 
-  // ── TEST 8: Security Boundary - Localhost & Loopback Blocking ───
-  await asyncTest('Blocks localhost and loopback targets from Nagios registration', async () => {
+  // ── TEST 8: Security Boundary & Private IP Validation ───────────
+  await asyncTest('Blocks localhost, missing, and invalid private IPs from Nagios registration', async () => {
     const origFind = Infrastructure.findById;
     const dangerousIps = ['127.0.0.1', 'localhost', '0.0.0.0', '::1'];
 
@@ -201,7 +201,8 @@ async function runTests() {
           user: mockUserId,
           status: 'PROVISIONED',
           configurationStatus: 'configured',
-          publicIp: ip,
+          publicIp: '54.210.12.34',
+          privateIp: ip,
           save: async function() { return this; }
         })
       });
@@ -214,11 +215,30 @@ async function runTests() {
       }
     }
 
+    // Missing private IP
+    Infrastructure.findById = () => ({
+      populate: async () => ({
+        _id: mockInfraId,
+        user: mockUserId,
+        status: 'PROVISIONED',
+        configurationStatus: 'configured',
+        publicIp: '54.210.12.34',
+        privateIp: null,
+        save: async function() { return this; }
+      })
+    });
+    try {
+      await nagiosService.registerHost(mockInfraId, mockUserId);
+      assert.fail('Should have rejected missing private IP');
+    } catch (err) {
+      assert(err.message.includes('private IP address is missing'), `Unexpected error: ${err.message}`);
+    }
+
     Infrastructure.findById = origFind;
   });
 
   // ── TEST 9: Dynamic Host Registration & Config File Generation ─
-  await asyncTest('Registers host, writes valid Nagios config file, and updates DB status', async () => {
+  await asyncTest('Registers host, writes valid Nagios config file with privateIp, and updates DB status', async () => {
     const origFind = Infrastructure.findById;
     let savedState = null;
 
@@ -229,6 +249,7 @@ async function runTests() {
         status: 'PROVISIONED',
         configurationStatus: 'configured',
         publicIp: '54.210.12.34',
+        privateIp: '10.0.1.25',
         applicationPort: 3000,
         deployment: { _id: mockDeploymentId, name: 'test-app' },
         save: async function() { savedState = this; return this; },
@@ -248,7 +269,8 @@ async function runTests() {
 
       const fileContent = fs.readFileSync(generatedFile, 'utf8');
       assert(fileContent.includes(`host_name               ${res.hostName}`), 'Config missing host_name');
-      assert(fileContent.includes('address                 54.210.12.34'), 'Config missing address');
+      assert(fileContent.includes('address                 10.0.1.25'), 'Config missing private IP address');
+      assert(!fileContent.includes('address                 54.210.12.34'), 'Config should use private IP, not public IP');
       assert(fileContent.includes('stackpilot_check_ping'), 'Config missing PING check');
       assert(fileContent.includes('stackpilot_check_ssh!22'), 'Config missing SSH check');
       assert(fileContent.includes('stackpilot_check_nrpe!check_disk'), 'Config missing Disk check');
@@ -455,9 +477,10 @@ servicestatus {
 
     // Verify dynamic application port in generateHostConfig
     const cfg8080 = nagiosService.generateHostConfig(
-      { _id: mockInfraId, publicIp: '54.210.12.34', applicationPort: 8080 },
+      { _id: mockInfraId, publicIp: '54.210.12.34', privateIp: '10.0.1.25', applicationPort: 8080 },
       { _id: mockDeploymentId, name: 'java-app' }
     );
+    assert(cfg8080.includes('address                 10.0.1.25'), 'Expected private IP in generated host config');
     assert(cfg8080.includes('stackpilot_check_http!8080!/'), 'Expected port 8080 in HTTP check');
 
     // Cleanup temp test dir
@@ -475,6 +498,7 @@ servicestatus {
       monitoringStatus: 'unavailable',
       monitoringError: 'Previous transient error',
       publicIp: '54.210.12.34',
+      privateIp: '10.0.1.25',
       applicationPort: 4000,
       deployment: { _id: mockDeploymentId, name: 'legacy-app' },
       save: async function() { return this; },
@@ -486,6 +510,7 @@ servicestatus {
       const first = await nagiosService.registerHost(mockInfraId, mockUserId);
       assert.strictEqual(first.status, 'registered');
       assert.strictEqual(existingInfraDoc.monitoringError, null);
+      assert.strictEqual(existingInfraDoc.publicIp, '54.210.12.34', 'publicIp must not be modified');
 
       const second = await nagiosService.registerHost(mockInfraId, mockUserId);
       assert.strictEqual(second.status, 'registered');
@@ -515,6 +540,7 @@ servicestatus {
       status: 'PROVISIONED',
       configurationStatus: 'configured',
       publicIp: '54.210.12.34',
+      privateIp: '10.0.1.25',
       applicationPort: 3000,
       deployment: { _id: mockDeploymentId, name: 'rollback-app' },
       save: async function() { return this; },
@@ -536,8 +562,8 @@ servicestatus {
     }
   });
 
-  // ── TEST 15: Missing Infrastructure & Invalid Public IP ────────
-  await asyncTest('Rejects missing infrastructure and non-IPv4 targets', async () => {
+  // ── TEST 15: Missing Infrastructure & Invalid Private IP ───────
+  await asyncTest('Rejects missing infrastructure and invalid private IPv4 targets', async () => {
     const origFind = Infrastructure.findById;
     Infrastructure.findById = () => ({ populate: async () => null });
     try {
@@ -553,14 +579,15 @@ servicestatus {
         user: mockUserId,
         status: 'PROVISIONED',
         configurationStatus: 'configured',
-        publicIp: 'not-an-ip'
+        publicIp: '54.210.12.34',
+        privateIp: 'not-an-ip'
       })
     });
     try {
       await nagiosService.registerHost(mockInfraId, mockUserId);
       assert.fail('Expected invalid IP error');
     } catch (err) {
-      assert(err.message.includes('not a valid IPv4 address'));
+      assert(err.message.includes('Invalid private IPv4 address'));
     } finally {
       Infrastructure.findById = origFind;
     }

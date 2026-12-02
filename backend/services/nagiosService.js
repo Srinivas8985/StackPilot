@@ -68,6 +68,28 @@ function execProcess(cmd, args = [], options = {}) {
 }
 
 /**
+ * Validate that an IP address is a valid IPv4 private IP and not loopback or localhost
+ */
+function validatePrivateIp(ip) {
+  if (!ip || typeof ip !== 'string' || !ip.trim()) {
+    throw new Error('Dedicated EC2 private IP address is missing or invalid.');
+  }
+
+  const trimmed = ip.trim().toLowerCase();
+  const dangerous = ['127.0.0.1', 'localhost', '0.0.0.0', '::1', '0.0.0.0/0'];
+  if (dangerous.includes(trimmed) || trimmed.startsWith('127.')) {
+    throw new Error(`Security boundary violation: Private IP ${ip} points to localhost or loopback.`);
+  }
+
+  const ipv4Pattern = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+  if (!ipv4Pattern.test(trimmed)) {
+    throw new Error(`Invalid private IPv4 address for Nagios monitoring: ${ip}`);
+  }
+
+  return trimmed;
+}
+
+/**
  * Validate that an IP address is valid public IPv4 and not loopback or localhost
  */
 function validatePublicIp(ip) {
@@ -193,7 +215,7 @@ function generateHostConfig(infra, deployment) {
   const rawName = String(deployment?.name || infra._id).replace(/[^\w\s.-]/g, '');
   const alias = `StackPilot Dedicated EC2 ${rawName}`;
   const port = Number(infra.applicationPort || deployment?.port || deployment?.buildConfig?.exposedPort || 3000);
-  const publicIp = validatePublicIp(infra.publicIp);
+  const privateIp = validatePrivateIp(infra.privateIp);
 
   return `# ==============================================================================
 # StackPilot Dedicated Host & Service Configuration
@@ -206,7 +228,7 @@ define host {
     use                     stackpilot-host
     host_name               ${hostName}
     alias                   ${alias}
-    address                 ${publicIp}
+    address                 ${privateIp}
     _INFRASTRUCTURE_ID      ${infra._id}
     _DEPLOYMENT_ID          ${deployment?._id || ''}
     _APP_PORT               ${port}
@@ -523,8 +545,8 @@ async function registerHost(infraId, userId) {
     throw new Error(`Cannot register monitoring while host configuration is ${infra.configurationStatus}. Ansible setup must complete first.`);
   }
 
-  // Target IP validation
-  validatePublicIp(infra.publicIp);
+  // Target private IP validation
+  validatePrivateIp(infra.privateIp);
 
   // Concurrency lock
   if (activeRegistrations.has(infraId.toString())) {
@@ -797,6 +819,7 @@ module.exports = {
   getNagiosHostName,
   generateHostConfig,
   ensureTemplatesConfig,
+  validatePrivateIp,
   validatePublicIp,
   validateNagiosConfig,
   reloadNagios,
