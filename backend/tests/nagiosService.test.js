@@ -593,6 +593,76 @@ servicestatus {
     }
   });
 
+  // ── TEST 16: getMonitoringStatus Live 7-Check Aggregation ──────
+  await asyncTest('getMonitoringStatus returns hostAddress, dynamic port, and accurate allChecksPassed state', async () => {
+    const origFind = Infrastructure.findById;
+    const testHost = `stackpilot-infra-${mockInfraId}`;
+    const makeStatusDat = (dockerState, dockerChecked = 1) => `
+hoststatus {
+\thost_name=${testHost}
+\thas_been_checked=1
+\tcurrent_state=0
+\tlast_check=1700000200
+\tplugin_output=PING OK
+}
+${['PING', 'SSH', 'Disk Utilization', 'CPU Load', 'Memory Utilization', 'Application HTTP Health'].map((svc) => `
+servicestatus {
+\thost_name=${testHost}
+\tservice_description=${svc}
+\thas_been_checked=1
+\tcurrent_state=0
+\tlast_check=1700000200
+\tplugin_output=${svc} OK
+}`).join('\n')}
+servicestatus {
+\thost_name=${testHost}
+\tservice_description=Docker Daemon
+\thas_been_checked=${dockerChecked}
+\tcurrent_state=${dockerState}
+\tlast_check=${dockerChecked ? 1700000200 : 0}
+\tplugin_output=${dockerChecked ? (dockerState === 0 ? 'Docker OK' : 'Docker CRITICAL') : ''}
+}
+`;
+
+    const infraDoc = {
+      _id: mockInfraId,
+      user: mockUserId,
+      status: 'PROVISIONED',
+      configurationStatus: 'configured',
+      monitoringStatus: 'registered',
+      nagiosHostName: testHost,
+      publicIp: '54.210.12.34',
+      privateIp: '10.0.1.25',
+      applicationPort: 8080,
+      applicationUrl: 'http://54.210.12.34:8080',
+      deployment: { _id: mockDeploymentId, port: 8080 },
+      save: async function() { return this; }
+    };
+    Infrastructure.findById = () => ({ populate: async () => infraDoc });
+
+    try {
+      fs.mkdirSync(TEST_NAGIOS_DIR, { recursive: true });
+
+      // Case 1: One check CRITICAL -> status critical, allChecksPassed false
+      fs.writeFileSync(process.env.NAGIOS_STATUS_FILE, makeStatusDat(2, 1), 'utf8');
+      const critRes = await nagiosService.getMonitoringStatus(mockInfraId, mockUserId);
+      assert.strictEqual(critRes.status, 'critical');
+      assert.strictEqual(critRes.allChecksPassed, false);
+      assert.strictEqual(critRes.hostAddress, '10.0.1.25');
+      assert.strictEqual(critRes.applicationPort, 8080);
+
+      // Case 2: All 7 checks OK -> status healthy, allChecksPassed true
+      fs.writeFileSync(process.env.NAGIOS_STATUS_FILE, makeStatusDat(0, 1), 'utf8');
+      const okRes = await nagiosService.getMonitoringStatus(mockInfraId, mockUserId);
+      assert.strictEqual(okRes.status, 'healthy');
+      assert.strictEqual(okRes.allChecksPassed, true);
+      assert.strictEqual(okRes.services.length, 7);
+    } finally {
+      Infrastructure.findById = origFind;
+      fs.rmSync(TEST_NAGIOS_DIR, { recursive: true, force: true });
+    }
+  });
+
   console.log('\n====================================================');
   console.log(`Test Results: ${passed} passed, ${failed} failed`);
   console.log('====================================================\n');

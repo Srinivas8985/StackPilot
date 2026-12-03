@@ -56,7 +56,12 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
   const [activeTab, setActiveTab] = useState('ansible'); // 'ansible', 'terraform', 'monitoring'
   const [monitoringData, setMonitoringData] = useState(null);
   const [monitoringLoading, setMonitoringLoading] = useState(false);
+  const [monitoringLastUpdated, setMonitoringLastUpdated] = useState(null);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [syncNotice, setSyncNotice] = useState(null);
   const logsEndRef = useRef(null);
+  const autoRegAttemptedRef = useRef(new Set());
+  const autoSyncAttemptedRef = useRef(new Set());
 
   useEffect(() => {
     setCurrentDep(deployment);
@@ -69,6 +74,17 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
     try {
       const res = await api.get(`/infrastructure/${id}/monitoring/status`);
       setMonitoringData(res.data);
+      setMonitoringLastUpdated(new Date());
+      if (res.data?.status) {
+        setInfra((prev) => prev ? {
+          ...prev,
+          monitoringStatus: res.data.status,
+          nagiosHostName: res.data.hostName || prev.nagiosHostName,
+          lastMonitoringCheck: res.data.lastCheck || prev.lastMonitoringCheck,
+          monitoringServices: res.data.services?.length ? res.data.services : prev.monitoringServices,
+          monitoringError: res.data.error ?? prev.monitoringError
+        } : prev);
+      }
     } catch (err) {
       console.warn('Failed to fetch monitoring status:', err.message);
     } finally {
@@ -98,12 +114,59 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
     }
   };
 
+  const handleRefreshInfrastructure = async (silent = false) => {
+    const id = infra?._id;
+    if (!id) return;
+    setSyncLoading(true);
+    if (!silent) setSyncNotice(null);
+    try {
+      const res = await api.post(`/infrastructure/${id}/refresh`);
+      if (res.data?.infrastructure) {
+        setInfra(res.data.infrastructure);
+      }
+      if (res.data?.publicIpChanged || res.data?.privateIpChanged) {
+        setSyncNotice({
+          type: 'success',
+          text: `${res.data.msg}${res.data.nagiosMessage ? ` • ${res.data.nagiosMessage}` : ''}`
+        });
+      } else if (!silent) {
+        setSyncNotice({
+          type: 'info',
+          text: `${res.data.msg}${res.data.nagiosMessage ? ` • ${res.data.nagiosMessage}` : ''}`
+        });
+      }
+      await fetchInfra();
+      if (res.data?.nagiosSynced) {
+        fetchMonitoringStatus(id);
+      }
+      if (onUpdated) onUpdated();
+    } catch (err) {
+      if (!silent) {
+        setSyncNotice({
+          type: 'error',
+          text: err.response?.data?.msg || 'Failed to synchronize EC2 instance details'
+        });
+      }
+    } finally {
+      setSyncLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (isOpen && deployment) {
       setLoading(true);
+      setSyncNotice(null);
       fetchInfra();
     }
   }, [isOpen, deployment?._id]);
+
+  // Auto-sync EC2 IPs once when opening modal for an already-provisioned EC2 instance
+  useEffect(() => {
+    if (!isOpen || !infra?._id || infra.status !== 'PROVISIONED' || !infra.ec2InstanceId) return;
+    if (autoSyncAttemptedRef.current.has(infra._id)) return;
+    autoSyncAttemptedRef.current.add(infra._id);
+    handleRefreshInfrastructure(true);
+  }, [isOpen, infra?._id, infra?.status, infra?.ec2InstanceId]);
 
   // Polling for live status across the full Terraform -> Ansible -> Jenkins workflow
   useEffect(() => {
@@ -117,17 +180,56 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
       ['building', 'transferring', 'deploying'].includes(currentDep?.remoteDeploymentStatus) ||
       ['queued', 'building'].includes(currentDep?.jenkinsBuildStatus);
 
-    if (!isInfraBusy && !isJenkinsBusy) {
+    const activeServices = monitoringData?.services || infra.monitoringServices || [];
+    const hasPendingChecks =
+      infra.monitoringStatus === 'registered' &&
+      (activeServices.length === 0 || activeServices.some((s) => s.status === 'PENDING'));
+
+    // Automatically register Nagios once Jenkins succeeds if not already registered
+    const jenkinsSucceeded =
+      currentDep?.remoteDeploymentStatus === 'running' ||
+      currentDep?.jenkinsBuildStatus === 'success';
+    if (
+      infra.status === 'PROVISIONED' &&
+      infra.configurationStatus === 'configured' &&
+      jenkinsSucceeded &&
+      (!infra.monitoringStatus || infra.monitoringStatus === 'pending') &&
+      !autoRegAttemptedRef.current.has(infra._id)
+    ) {
+      autoRegAttemptedRef.current.add(infra._id);
+      api.post(`/infrastructure/${infra._id}/monitoring/register`)
+        .then(() => {
+          fetchInfra();
+          fetchMonitoringStatus(infra._id);
+        })
+        .catch((err) => {
+          console.warn('Auto Nagios registration note:', err.response?.data?.msg || err.message);
+          fetchInfra();
+        });
+    }
+
+    if (!isInfraBusy && !isJenkinsBusy && !hasPendingChecks) {
       if (onUpdated) onUpdated();
       return;
     }
 
-    const interval = setInterval(fetchInfra, 3000);
+    const interval = setInterval(() => {
+      if (isInfraBusy || isJenkinsBusy) {
+        fetchInfra();
+      }
+      if (hasPendingChecks) {
+        fetchMonitoringStatus(infra._id);
+      }
+    }, 4000);
     return () => clearInterval(interval);
   }, [
     isOpen,
+    infra?._id,
     infra?.status,
     infra?.configurationStatus,
+    infra?.monitoringStatus,
+    monitoringData?.services,
+    infra?.monitoringServices,
     currentDep?.status,
     currentDep?.remoteDeploymentStatus,
     currentDep?.jenkinsBuildStatus
@@ -273,6 +375,23 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
       ? currentDep.jenkinsBuildStatus
       : 'idle';
   const jenkinsStatusConfig = JENKINS_STATUS_MAP[effectiveJenkinsStatus] || JENKINS_STATUS_MAP.idle;
+
+  const monitoringServicesList = monitoringData?.services || infra?.monitoringServices || [];
+  const hasAnyPendingCheck = monitoringServicesList.some((s) => s.status === 'PENDING');
+  const attentionServices = monitoringServicesList.filter((s) =>
+    ['WARNING', 'CRITICAL', 'UNKNOWN'].includes(s.status)
+  );
+  const monitoringVerified =
+    infra?.monitoringStatus === 'healthy' &&
+    monitoringServicesList.length >= 7 &&
+    monitoringServicesList.every((s) => s.status === 'OK');
+  const jenkinsCompleted = effectiveJenkinsStatus === 'running';
+  const allStagesCompleted = isFullyReady && jenkinsCompleted && monitoringVerified;
+
+  const appExposedPort = currentDep?.port || infra?.applicationPort || currentDep?.buildConfig?.exposedPort || 3000;
+  const appContainerPort = currentDep?.buildConfig?.exposedPort || infra?.applicationPort || 3000;
+  const appLiveUrl = infra?.applicationUrl || currentDep?.deploymentUrl || (infra?.publicIp ? `http://${infra.publicIp}:${appExposedPort}` : null);
+
   const sshUser = infra?.amiOs === 'ubuntu' ? 'ubuntu' : 'ec2-user';
   const sshCmd = infra?.publicIp
     ? `ssh -i ${infra.sshKeyName ? `~/.ssh/${infra.sshKeyName}.pem` : '<your-key.pem>'} ${sshUser}@${infra.publicIp}`
@@ -307,6 +426,17 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {infra?.ec2InstanceId && infra?.status !== 'DESTROYED' && (
+              <button
+                onClick={() => handleRefreshInfrastructure(false)}
+                disabled={syncLoading}
+                title="Sync live EC2 IP addresses, state, and Nagios target"
+                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 transition-colors flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncLoading ? 'animate-spin' : ''}`} />
+                {syncLoading ? 'Syncing…' : 'Refresh Infrastructure'}
+              </button>
+            )}
             <button
               onClick={fetchInfra}
               title="Refresh Status"
@@ -325,6 +455,24 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+
+          {syncNotice && (
+            <div className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+              syncNotice.type === 'success'
+                ? 'bg-mint-500/10 border-mint-500/30 text-mint-300'
+                : syncNotice.type === 'error'
+                ? 'bg-red-500/10 border-red-500/30 text-red-300'
+                : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
+            }`}>
+              <span>{syncNotice.text}</span>
+              <button
+                onClick={() => setSyncNotice(null)}
+                className="text-slate-400 hover:text-white text-xs px-1"
+              >
+                ✕
+              </button>
+            </div>
+          )}
 
           {/* Overall Readiness & Multi-Stage Cards (4-Stage DevOps Pipeline) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
@@ -484,135 +632,226 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
             </div>
           </div>
 
-          {/* Overall Readiness Indicator */}
-          <div className={`p-3 rounded-xl border flex items-center justify-between ${
-            effectiveJenkinsStatus === 'running'
-              ? 'border-mint-500/30 bg-mint-500/10 text-mint-300'
+          {/* 3-Stage Overall Completion Indicator */}
+          <div className={`p-3.5 rounded-xl border space-y-2.5 ${
+            allStagesCompleted
+              ? 'border-mint-500/40 bg-mint-500/10 text-mint-300'
+              : attentionServices.length > 0
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
               : effectiveJenkinsStatus === 'failed'
               ? 'border-red-500/30 bg-red-500/10 text-red-300'
               : isFullyReady
               ? 'border-purple-500/30 bg-purple-500/10 text-purple-300'
               : 'border-royal-800 bg-royal-900/40 text-blue-200/80'
           }`}>
-            <div className="flex items-center gap-2 text-xs font-medium">
-              {effectiveJenkinsStatus === 'running' ? (
-                <>
-                  <CheckCircle2 className="w-4 h-4 text-mint-400 shrink-0" />
-                  <span>Pipeline complete! Application container is running live on dedicated EC2 node ({infra?.publicIp}).</span>
-                </>
-              ) : effectiveJenkinsStatus === 'failed' ? (
-                <>
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                  <span>Jenkins deployment failed. Check Jenkins build logs or click Retry on Stage 3.</span>
-                </>
-              ) : isFullyReady ? (
-                <>
-                  <Wrench className="w-4 h-4 text-mint-400 shrink-0" />
-                  <span>
-                    {['queued', 'building', 'transferring', 'deploying'].includes(effectiveJenkinsStatus)
-                      ? `Infrastructure provisioned & Ansible configured! Jenkins build${currentDep?.jenkinsBuildNumber ? ` #${currentDep.jenkinsBuildNumber}` : ''} is currently running...`
-                      : 'Infrastructure provisioned & Ansible configured! Ready for Jenkins application deployment.'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
-                  <span>
-                    {infra?.status !== 'PROVISIONED'
-                      ? 'Waiting for Terraform to complete EC2 provisioning...'
-                      : 'Waiting for Ansible to verify Docker Engine and finish host configuration...'}
-                  </span>
-                </>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-medium">
+                {allStagesCompleted ? (
+                  <>
+                    <CheckCircle2 className="w-4 h-4 text-mint-400 shrink-0" />
+                    <span className="font-semibold">Deployment & Monitoring Completed — All 7 Nagios checks are OK on {infra?.privateIp || infra?.publicIp}.</span>
+                  </>
+                ) : attentionServices.length > 0 ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>
+                      Monitoring attention needed:{' '}
+                      {attentionServices.map((s) => `${s.name} (${s.status})`).join(', ')}
+                    </span>
+                  </>
+                ) : effectiveJenkinsStatus === 'failed' ? (
+                  <>
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <span>Jenkins deployment failed. Check Jenkins build logs or click Retry on Stage 3.</span>
+                  </>
+                ) : jenkinsCompleted ? (
+                  <>
+                    <Activity className="w-4 h-4 text-cyan-400 shrink-0 animate-pulse" />
+                    <span>
+                      {infra?.monitoringStatus === 'unavailable'
+                        ? `Jenkins deployed! Nagios registration needs attention: ${infra?.monitoringError || 'check Nagios configuration'}`
+                        : hasAnyPendingCheck || infra?.monitoringStatus === 'registered'
+                        ? 'Jenkins deployed! Nagios host registered — executing initial 7 monitoring checks...'
+                        : 'Jenkins deployed! Register Nagios monitoring to verify all 7 health checks.'}
+                    </span>
+                  </>
+                ) : isFullyReady ? (
+                  <>
+                    <Wrench className="w-4 h-4 text-mint-400 shrink-0" />
+                    <span>
+                      {['queued', 'building', 'transferring', 'deploying'].includes(effectiveJenkinsStatus)
+                        ? `Infrastructure provisioned & Ansible configured! Jenkins build${currentDep?.jenkinsBuildNumber ? ` #${currentDep.jenkinsBuildNumber}` : ''} is currently running...`
+                        : 'Infrastructure provisioned & Ansible configured! Ready for Jenkins application deployment.'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <span>
+                      {infra?.status !== 'PROVISIONED'
+                        ? 'Waiting for Terraform to complete EC2 provisioning...'
+                        : 'Waiting for Ansible to verify Docker Engine and finish host configuration...'}
+                    </span>
+                  </>
+                )}
+              </div>
+              {['PROVISIONED', 'FAILED'].includes(infra?.status) && (
+                <button
+                  onClick={() => setShowConfirmDestroy(true)}
+                  disabled={actionLoading}
+                  className="px-3 py-1 text-xs font-semibold bg-red-500/10 text-red-400 border border-red-500/30 rounded-lg hover:bg-red-500/20 transition-colors flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Destroy EC2
+                </button>
               )}
             </div>
-            {['PROVISIONED', 'FAILED'].includes(infra?.status) && (
-              <button
-                onClick={() => setShowConfirmDestroy(true)}
-                disabled={actionLoading}
-                className="px-3 py-1 text-xs font-semibold bg-red-500/10 text-red-400 border border-red-500/30 rounded-lg hover:bg-red-500/20 transition-colors flex items-center gap-1"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Destroy EC2
-              </button>
-            )}
+
+            {/* Distinct 3-Stage Milestone Pills */}
+            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/10 text-[11px]">
+              <span className={`px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+                isFullyReady ? 'bg-mint-500/15 border-mint-500/30 text-mint-300' : 'bg-slate-800/60 border-slate-700 text-slate-400'
+              }`}>
+                <CheckCircle2 className="w-3 h-3" />
+                1. Infrastructure Ready
+              </span>
+              <span className={`px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+                jenkinsCompleted
+                  ? 'bg-mint-500/15 border-mint-500/30 text-mint-300'
+                  : effectiveJenkinsStatus === 'failed'
+                  ? 'bg-red-500/15 border-red-500/30 text-red-300'
+                  : 'bg-slate-800/60 border-slate-700 text-slate-400'
+              }`}>
+                <Rocket className="w-3 h-3" />
+                2. Jenkins Deployment {jenkinsCompleted ? 'Completed' : effectiveJenkinsStatus === 'failed' ? 'Failed' : 'Pending'}
+              </span>
+              <span className={`px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+                monitoringVerified
+                  ? 'bg-mint-500/15 border-mint-500/30 text-mint-300'
+                  : attentionServices.length > 0
+                  ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                  : 'bg-slate-800/60 border-slate-700 text-slate-400'
+              }`}>
+                <Activity className="w-3 h-3" />
+                3. Nagios Monitoring {monitoringVerified ? 'Verified' : attentionServices.length > 0 ? 'Attention Needed' : hasAnyPendingCheck ? 'Checking...' : 'Pending'}
+              </span>
+            </div>
           </div>
 
-          {/* Infrastructure Metrics Cards */}
+          {/* Infrastructure Summary Cards */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <div className="p-3.5 rounded-xl bg-royal-900/40 border border-royal-800">
               <div className="flex items-center gap-1.5 text-blue-200/60 text-xs mb-1">
                 <Globe className="w-3.5 h-3.5" />
-                AWS Region
+                AWS Region & OS
               </div>
               <div className="text-sm font-semibold text-white font-mono">{infra?.awsRegion || 'us-east-1'}</div>
-              <div className="text-[10px] text-slate-400">{infra?.availabilityZone || 'Zone pending'}</div>
+              <div className="text-[10px] text-slate-400 capitalize">{infra?.amiOs || 'Ubuntu'} • {infra?.instanceType || 't3.micro'}</div>
             </div>
 
             <div className="p-3.5 rounded-xl bg-royal-900/40 border border-royal-800">
-              <div className="flex items-center gap-1.5 text-blue-200/60 text-xs mb-1">
-                <Cpu className="w-3.5 h-3.5" />
-                Instance Type
-              </div>
-              <div className="text-sm font-semibold text-white font-mono">{infra?.instanceType || 't3.micro'}</div>
-              <div className="text-[10px] text-slate-400 capitalize">{infra?.amiOs || 'Ubuntu'} 22.04</div>
-            </div>
-
-            <div className="p-3.5 rounded-xl bg-royal-900/40 border border-royal-800">
-              <div className="flex items-center gap-1.5 text-blue-200/60 text-xs mb-1">
-                <Server className="w-3.5 h-3.5" />
-                EC2 Instance ID
+              <div className="flex items-center justify-between text-blue-200/60 text-xs mb-1">
+                <span className="flex items-center gap-1.5">
+                  <Server className="w-3.5 h-3.5" />
+                  EC2 Instance
+                </span>
+                {infra?.ec2InstanceState && (
+                  <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono uppercase ${
+                    infra.ec2InstanceState === 'running' ? 'bg-mint-500/15 text-mint-300' :
+                    infra.ec2InstanceState === 'stopped' ? 'bg-amber-500/15 text-amber-300' :
+                    infra.ec2InstanceState === 'terminated' ? 'bg-red-500/15 text-red-300' :
+                    'bg-slate-800 text-slate-300'
+                  }`}>
+                    {infra.ec2InstanceState}
+                  </span>
+                )}
               </div>
               <div className="text-sm font-semibold text-white font-mono truncate">
                 {infra?.ec2InstanceId || 'Pending…'}
               </div>
-              <div className="text-[10px] text-slate-400">AWS Virtual Server</div>
+              <div className="text-[10px] text-slate-400">
+                {infra?.lastSyncedAt
+                  ? `Synced ${new Date(infra.lastSyncedAt).toLocaleTimeString()}`
+                  : `Infra: ${infra?.status || 'PENDING'} • Config: ${infra?.configurationStatus || 'pending'}`}
+              </div>
             </div>
 
             <div className="p-3.5 rounded-xl bg-royal-900/40 border border-royal-800">
               <div className="flex items-center gap-1.5 text-blue-200/60 text-xs mb-1">
                 <Shield className="w-3.5 h-3.5" />
-                Security Group
+                Network (Public / Private)
               </div>
-              <div className="text-sm font-semibold text-white font-mono truncate">
-                {infra?.securityGroupId || 'Auto-created'}
+              <div className="text-xs font-semibold text-mint-400 font-mono truncate">
+                Pub: {infra?.publicIp || 'Pending'}
               </div>
-              <div className="text-[10px] text-slate-400">SSH: {infra?.sshAllowedCidr || '0.0.0.0/0'}</div>
+              <div className="text-[10px] text-cyan-300 font-mono truncate">
+                Priv (Nagios): {infra?.privateIp || 'Pending'}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-royal-900/40 border border-royal-800">
+              <div className="flex items-center gap-1.5 text-blue-200/60 text-xs mb-1">
+                <Activity className="w-3.5 h-3.5" />
+                Nagios Host
+              </div>
+              <div className="text-xs font-semibold text-white font-mono truncate">
+                {infra?.nagiosHostName || 'Not Registered'}
+              </div>
+              <div className="text-[10px] text-slate-400">Status: {nagiosStatusConfig.label}</div>
             </div>
           </div>
 
-          {/* Public IP and URLs */}
+          {/* Application Information & Public Access */}
           {infra?.publicIp && (
             <div className="space-y-3">
               <div className="p-4 rounded-xl bg-royal-900/50 border border-royal-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs text-blue-200 font-medium">Public IPv4 Address</span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-sm font-bold text-mint-400">{infra.publicIp}</span>
-                    <button
-                      onClick={() => copyToClipboard(infra.publicIp, 'ip')}
-                      className="p-1 rounded hover:bg-royal-800 text-slate-400 hover:text-white transition-colors"
-                      title="Copy Public IP"
-                    >
-                      {copiedKey === 'ip' ? <Check className="w-3.5 h-3.5 text-mint-400" /> : <Copy className="w-3.5 h-3.5" />}
-                    </button>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <span className="text-blue-200/60 block text-[10px]">Public IPv4</span>
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <span className="font-mono font-bold text-mint-400">{infra.publicIp}</span>
+                      <button
+                        onClick={() => copyToClipboard(infra.publicIp, 'ip')}
+                        className="p-0.5 rounded hover:bg-royal-800 text-slate-400 hover:text-white transition-colors"
+                        title="Copy Public IP"
+                      >
+                        {copiedKey === 'ip' ? <Check className="w-3 h-3 text-mint-400" /> : <Copy className="w-3 h-3" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-blue-200/60 block text-[10px]">Exposed / Host Port</span>
+                    <span className="font-mono font-semibold text-white mt-0.5 block">{appExposedPort}</span>
+                  </div>
+                  <div>
+                    <span className="text-blue-200/60 block text-[10px]">Container Port</span>
+                    <span className="font-mono font-semibold text-white mt-0.5 block">{appContainerPort}</span>
+                  </div>
+                  <div>
+                    <span className="text-blue-200/60 block text-[10px]">Container Status</span>
+                    <span className={`font-mono font-semibold mt-0.5 block capitalize ${
+                      currentDep?.status === 'running' ? 'text-mint-400' : currentDep?.status === 'failed' ? 'text-red-400' : 'text-amber-300'
+                    }`}>
+                      {currentDep?.status || effectiveJenkinsStatus}
+                    </span>
                   </div>
                 </div>
 
-                {infra.applicationUrl && (
+                {appLiveUrl && (
                   <div className="flex items-center justify-between pt-2 border-t border-royal-800/60">
                     <span className="text-xs text-blue-200 font-medium">Dedicated Application URL</span>
                     <div className="flex items-center gap-2">
                       <a
-                        href={infra.applicationUrl}
+                        href={appLiveUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="font-mono text-xs text-cyan-400 hover:underline flex items-center gap-1"
                       >
-                        {infra.applicationUrl}
+                        {appLiveUrl}
                         <ExternalLink className="w-3 h-3" />
                       </a>
                       <button
-                        onClick={() => copyToClipboard(infra.applicationUrl, 'url')}
+                        onClick={() => copyToClipboard(appLiveUrl, 'url')}
                         className="p-1 rounded hover:bg-royal-800 text-slate-400 hover:text-white transition-colors"
                         title="Copy URL"
                       >
@@ -716,9 +955,16 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                           {monitoringData?.hostState || (infra?.monitoringStatus === 'registered' ? 'ACTIVE' : infra?.monitoringStatus || 'PENDING')}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-400">
-                        {monitoringData?.lastCheck ? `Last Check: ${new Date(monitoringData.lastCheck).toLocaleTimeString()}` : 'Awaiting check cycle'}
-                        {monitoringData?.isLive && <span className="ml-2 text-mint-400 font-semibold">• Live Nagios Daemon</span>}
+                      <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
+                        <span>{monitoringData?.lastCheck ? `Last Check: ${new Date(monitoringData.lastCheck).toLocaleTimeString()}` : 'Awaiting check cycle'}</span>
+                        {(monitoringData?.hostAddress || infra?.privateIp) && (
+                          <span className="font-mono text-cyan-300/80">• Target: {monitoringData?.hostAddress || infra?.privateIp}</span>
+                        )}
+                        {monitoringData?.isLive && <span className="text-mint-400 font-semibold">• Live Nagios Daemon</span>}
+                        {hasAnyPendingCheck && <span className="text-amber-300 font-semibold">• Running initial checks…</span>}
+                        {monitoringLastUpdated && (
+                          <span className="text-slate-500">• Updated {monitoringLastUpdated.toLocaleTimeString()}</span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -785,9 +1031,11 @@ export default function InfrastructureModal({ isOpen, onClose, deployment, onUpd
                       const isOk = srv.status === 'OK';
                       const isWarn = srv.status === 'WARNING';
                       const isCrit = srv.status === 'CRITICAL';
+                      const isUnknown = srv.status === 'UNKNOWN';
                       const badgeBg = isOk ? 'bg-mint-500/10 text-mint-400 border-mint-500/30' :
                                       isWarn ? 'bg-amber-500/10 text-amber-400 border-amber-500/30' :
                                       isCrit ? 'bg-red-500/10 text-red-400 border-red-500/30' :
+                                      isUnknown ? 'bg-blue-500/10 text-blue-300 border-blue-500/30' :
                                       'bg-slate-800/40 text-slate-400 border-slate-700';
 
                       return (

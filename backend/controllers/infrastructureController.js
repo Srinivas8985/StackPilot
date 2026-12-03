@@ -3,6 +3,7 @@ const Deployment = require('../models/Deployment');
 const {
   provisionDedicatedInfrastructure,
   destroyDedicatedInfrastructure,
+  syncInfrastructureDetails,
   isTerraformAvailable
 } = require('../services/terraformService');
 const {
@@ -281,6 +282,28 @@ exports.retryInfrastructure = async (req, res) => {
   } catch (err) {
     console.error('[InfrastructureController] Retry error:', err);
     res.status(500).json({ msg: 'Server error', error: err.message });
+  }
+};
+
+// @route   POST /api/infrastructure/:id/refresh
+// @desc    Sync live EC2 IP addresses, state, deployment URL, and Nagios config
+// @access  Private
+exports.refreshInfrastructure = async (req, res) => {
+  try {
+    const result = await syncInfrastructureDetails(req.params.id, req.user.id);
+    const msg = result.publicIpChanged || result.privateIpChanged
+      ? `EC2 IP synchronized (Public: ${result.publicIp || 'none'}, Private: ${result.privateIp || 'none'})`
+      : `Infrastructure synchronized (${result.instanceState})`;
+    res.json({
+      msg,
+      ...result
+    });
+  } catch (err) {
+    console.error('[InfrastructureController] Refresh infrastructure error:', err);
+    const statusCode = err.message.includes('Unauthorized') ? 403 :
+                       err.message.includes('not found') ? 404 :
+                       err.message.includes('Failed to query AWS EC2') ? 502 : 400;
+    res.status(statusCode).json({ msg: err.message });
   }
 };
 

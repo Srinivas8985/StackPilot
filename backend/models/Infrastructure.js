@@ -84,6 +84,11 @@ const infrastructureSchema = new mongoose.Schema({
     default: null,
     trim: true
   },
+  ec2InstanceState: {
+    type: String,
+    default: null,
+    trim: true
+  },
   publicIp: {
     type: String,
     default: null,
@@ -93,6 +98,15 @@ const infrastructureSchema = new mongoose.Schema({
     type: String,
     default: null,
     trim: true
+  },
+  publicDns: {
+    type: String,
+    default: null,
+    trim: true
+  },
+  lastSyncedAt: {
+    type: Date,
+    default: null
   },
   availabilityZone: {
     type: String,

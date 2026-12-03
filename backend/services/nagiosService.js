@@ -725,14 +725,21 @@ async function getMonitoringStatus(infraId, userId) {
   const hostName = infra.nagiosHostName || getNagiosHostName(infraId);
   const hostConfigFile = path.join(NAGIOS_HOSTS_DIR, `${hostName}.cfg`);
   const isRegistered = fs.existsSync(hostConfigFile) || ['registered', 'healthy', 'warning', 'critical'].includes(infra.monitoringStatus);
+  const appPort = Number(infra.applicationPort || infra.deployment?.port || infra.deployment?.buildConfig?.exposedPort || 3000);
+  const appUrl = infra.applicationUrl || infra.deployment?.deploymentUrl || null;
 
   if (!isRegistered) {
     return {
       hostName,
+      hostAddress: infra.privateIp || null,
+      publicIp: infra.publicIp || null,
+      applicationPort: appPort,
+      applicationUrl: appUrl,
       status: infra.monitoringStatus || 'pending',
       registered: false,
       lastCheck: infra.lastMonitoringCheck,
-      error: infra.monitoringError,
+      error: infra.monitoringError || null,
+      allChecksPassed: false,
       services: []
     };
   }
@@ -744,14 +751,16 @@ async function getMonitoringStatus(infraId, userId) {
     // Determine overall health based on real service states (never mark healthy while checks are PENDING)
     const hasCritical = liveData.services.some(s => s.status === 'CRITICAL');
     const hasWarning = liveData.services.some(s => s.status === 'WARNING');
+    const hasUnknown = liveData.services.some(s => s.status === 'UNKNOWN');
     const hasPending = liveData.services.some(s => s.status === 'PENDING');
     const overallStatus = hasCritical
       ? 'critical'
       : hasWarning
       ? 'warning'
-      : hasPending
+      : (hasPending || hasUnknown)
       ? 'registered'
       : 'healthy';
+    const allChecksPassed = !hasCritical && !hasWarning && !hasUnknown && !hasPending && liveData.services.length >= 7;
 
     if (hasPending) {
       triggerImmediateCheck(hostName);
@@ -770,12 +779,18 @@ async function getMonitoringStatus(infraId, userId) {
 
     return {
       hostName,
+      hostAddress: infra.privateIp || null,
+      publicIp: infra.publicIp || null,
+      applicationPort: appPort,
+      applicationUrl: appUrl,
       status: overallStatus,
       registered: true,
       hostState: liveData.hostStatus?.state || 'PENDING',
       hostOutput: liveData.hostStatus?.output || 'Host registered in Nagios',
       lastCheck: infra.lastMonitoringCheck,
       registeredAt: infra.monitoringRegisteredAt,
+      error: infra.monitoringError || null,
+      allChecksPassed,
       services: liveData.services,
       isLive: true
     };
@@ -790,12 +805,18 @@ async function getMonitoringStatus(infraId, userId) {
 
   return {
     hostName,
+    hostAddress: infra.privateIp || null,
+    publicIp: infra.publicIp || null,
+    applicationPort: appPort,
+    applicationUrl: appUrl,
     status: infra.monitoringStatus === 'pending' ? 'registered' : (infra.monitoringStatus || 'registered'),
     registered: true,
     hostState: 'PENDING',
     hostOutput: 'Host registered in Nagios; awaiting initial check cycle',
     lastCheck: infra.lastMonitoringCheck || null,
     registeredAt: infra.monitoringRegisteredAt,
+    error: infra.monitoringError || null,
+    allChecksPassed: false,
     services: currentServices,
     isLive: false,
     note: 'Monitoring registered; awaiting next scheduled Nagios check cycle.'

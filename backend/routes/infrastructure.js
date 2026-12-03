@@ -38,6 +38,11 @@ router.post('/:id/destroy', auth, infrastructureController.destroyInfrastructure
 // @access  Private
 router.post('/:id/retry', auth, infrastructureController.retryInfrastructure);
 
+// @route   POST /api/infrastructure/:id/refresh
+// @desc    Synchronize live AWS EC2 IP addresses, state, and Nagios config
+// @access  Private
+router.post('/:id/refresh', auth, infrastructureController.refreshInfrastructure);
+
 // =============== ANSIBLE CONFIGURATION ROUTES ===============
 
 // @route   POST /api/infrastructure/:id/configure

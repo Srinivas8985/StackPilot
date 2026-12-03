@@ -302,8 +302,10 @@ async function provisionDedicatedInfrastructure(infraId) {
     infra.status = 'PROVISIONED';
     infra.configurationStatus = 'pending';
     infra.ec2InstanceId = instanceId;
+    infra.ec2InstanceState = 'running';
     infra.publicIp = publicIp;
     infra.privateIp = privateIp;
+    infra.lastSyncedAt = new Date();
     infra.availabilityZone = availabilityZone;
     infra.securityGroupId = securityGroupId;
     infra.applicationUrl = appUrl;
@@ -413,11 +415,159 @@ async function destroyDedicatedInfrastructure(infraId) {
   }
 }
 
+/**
+ * Query AWS EC2 for live instance metadata and synchronize Infrastructure,
+ * linked Deployment targetHost/URL, and Nagios host configuration (privateIp).
+ */
+async function syncInfrastructureDetails(infraId, userId = null) {
+  const infra = await Infrastructure.findById(infraId).populate('deployment');
+  if (!infra) {
+    throw new Error(`Infrastructure record ${infraId} not found.`);
+  }
+
+  if (userId && infra.user.toString() !== userId.toString()) {
+    throw new Error(`Unauthorized: User ${userId} does not own infrastructure ${infraId}`);
+  }
+
+  if (!infra.ec2InstanceId) {
+    throw new Error('EC2 instance ID is not assigned yet for this infrastructure.');
+  }
+
+  if (infra.status === 'DESTROYED') {
+    throw new Error('Cannot synchronize a DESTROYED infrastructure record.');
+  }
+
+  const awsBin = process.env.AWS_CLI_PATH || 'aws';
+  let ec2Instance;
+  try {
+    const { stdout } = await execFilePromise(
+      awsBin,
+      [
+        'ec2',
+        'describe-instances',
+        '--instance-ids',
+        infra.ec2InstanceId,
+        '--region',
+        infra.awsRegion || 'us-east-1',
+        '--output',
+        'json'
+      ],
+      { timeout: 20000, env: { ...process.env } }
+    );
+    const parsed = JSON.parse(stdout || '{}');
+    ec2Instance = parsed?.Reservations?.[0]?.Instances?.[0];
+  } catch (awsErr) {
+    throw new Error(`Failed to query AWS EC2 for instance ${infra.ec2InstanceId}: ${awsErr.stderr || awsErr.message}`);
+  }
+
+  if (!ec2Instance) {
+    throw new Error(`EC2 instance ${infra.ec2InstanceId} was not found in region ${infra.awsRegion || 'us-east-1'}.`);
+  }
+
+  const previousPublicIp = infra.publicIp || null;
+  const previousPrivateIp = infra.privateIp || null;
+  const instanceState = ec2Instance.State?.Name || 'unknown';
+  const livePublicIp = ec2Instance.PublicIpAddress || null;
+  const livePrivateIp = ec2Instance.PrivateIpAddress || previousPrivateIp;
+  const liveAz = ec2Instance.Placement?.AvailabilityZone || infra.availabilityZone;
+  const liveType = ec2Instance.InstanceType || infra.instanceType;
+  const liveDns = ec2Instance.PublicDnsName || null;
+
+  const publicIpChanged = Boolean(livePublicIp && livePublicIp !== previousPublicIp);
+  const privateIpChanged = Boolean(livePrivateIp && livePrivateIp !== previousPrivateIp);
+
+  infra.ec2InstanceState = instanceState;
+  infra.publicIp = livePublicIp || (instanceState === 'stopped' || instanceState === 'terminated' ? null : previousPublicIp);
+  infra.privateIp = livePrivateIp;
+  infra.availabilityZone = liveAz;
+  infra.instanceType = liveType;
+  infra.publicDns = liveDns;
+  infra.lastSyncedAt = new Date();
+
+  const port = infra.applicationPort || infra.deployment?.port || infra.deployment?.buildConfig?.exposedPort || 3000;
+  infra.applicationUrl = infra.publicIp ? `http://${infra.publicIp}:${port}` : null;
+
+  if (infra.ansibleHandoff) {
+    infra.ansibleHandoff.publicIp = infra.publicIp;
+    infra.ansibleHandoff.privateIp = infra.privateIp;
+    if (infra.ansibleHandoff.sshConnectionInfo) {
+      infra.ansibleHandoff.sshConnectionInfo.host = infra.publicIp;
+    }
+    infra.markModified('ansibleHandoff');
+  }
+
+  await infra.save();
+
+  // Keep linked Deployment targetHost & deploymentUrl in sync for future deploys/access
+  if (infra.deployment) {
+    const depId = infra.deployment._id || infra.deployment;
+    const depUpdate = {};
+    if (infra.publicIp) {
+      depUpdate.targetHost = infra.publicIp;
+      depUpdate.deploymentUrl = infra.applicationUrl;
+    }
+    if (Object.keys(depUpdate).length > 0) {
+      await Deployment.findByIdAndUpdate(depId, depUpdate);
+    }
+  }
+
+  // Synchronize Nagios if host is registered
+  let nagiosSynced = false;
+  let nagiosMessage = 'Nagios not registered yet';
+  const isNagiosRegistered =
+    Boolean(infra.nagiosHostName) ||
+    ['registered', 'healthy', 'warning', 'critical'].includes(infra.monitoringStatus);
+
+  if (isNagiosRegistered) {
+    const nagiosService = require('./nagiosService');
+    if (instanceState !== 'running') {
+      nagiosMessage = `Instance is ${instanceState}; Nagios host kept on private IP ${infra.privateIp || 'N/A'}`;
+    } else if (privateIpChanged) {
+      const prevServices = Array.isArray(infra.monitoringServices) ? [...infra.monitoringServices] : [];
+      await nagiosService.registerHost(infra._id, infra.user);
+      if (prevServices.length > 0) {
+        await Infrastructure.findByIdAndUpdate(infra._id, { monitoringServices: prevServices });
+      }
+      nagiosSynced = true;
+      nagiosMessage = `Nagios host updated to new private IP ${infra.privateIp} and reloaded`;
+    } else if (infra.nagiosHostName) {
+      nagiosService.triggerImmediateCheck(infra.nagiosHostName);
+      nagiosSynced = true;
+      nagiosMessage = `Nagios verified on private IP ${infra.privateIp}; fresh checks scheduled`;
+    }
+  }
+
+  await pushInfraLog(
+    infraId,
+    `EC2 sync (${instanceState}): Public IP ${previousPublicIp || 'none'} -> ${infra.publicIp || 'none'}, Private IP ${previousPrivateIp || 'none'} -> ${infra.privateIp || 'none'}`,
+    publicIpChanged || privateIpChanged ? 'success' : 'info'
+  );
+
+  const refreshedInfra = await Infrastructure.findById(infraId);
+
+  return {
+    infrastructure: refreshedInfra,
+    instanceState,
+    publicIp: refreshedInfra.publicIp,
+    privateIp: refreshedInfra.privateIp,
+    publicDns: refreshedInfra.publicDns,
+    applicationUrl: refreshedInfra.applicationUrl,
+    previousPublicIp,
+    previousPrivateIp,
+    publicIpChanged,
+    privateIpChanged,
+    nagiosSynced,
+    nagiosMessage,
+    lastSyncedAt: refreshedInfra.lastSyncedAt
+  };
+}
+
 module.exports = {
   isTerraformAvailable,
   prepareWorkspace,
   provisionDedicatedInfrastructure,
   destroyDedicatedInfrastructure,
+  syncInfrastructureDetails,
   pushInfraLog
 };
 
